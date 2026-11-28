@@ -6,9 +6,9 @@
 
 # MineLink
 
-MineLink is a Velocity plugin that verifies player logins against both [Minehut](https://minehut.com) and [MineKeep](https://minekeep.net) directly from your own proxy—no third-party session relay, no custom proxy fork.
+MineLink is a Velocity plugin that verifies player logins against both [Minehut](https://minehut.com) and [MineKeep](https://minekeep.net) directly from your own proxy—no third-party session relay, no custom proxy fork. It can also let regular Mojang accounts join directly alongside them, through an optional built-in PROXY protocol bridge.
 
-Any hosted relay sits in a position of complete trust: whoever runs the session server can vouch for any player on every server pointing at it. Moving that lookup inside your proxy takes the middleman out. Your Velocity instance talks straight to Minehut and MineKeep over HTTPS, and because the plugin relies only on public Velocity APIs, you stay on upstream Velocity 3.4+ or 4.x and update normally when PaperMC cuts a release.
+Any hosted relay sits in a position of complete trust: whoever runs the session server can vouch for any player on every server pointing at it. Moving that lookup inside your proxy takes the middleman out. Your Velocity instance talks straight to Minehut and MineKeep (and Mojang, if you enable it) over HTTPS, and because the plugin relies only on public Velocity APIs, you stay on upstream Velocity 3.4+ or 4.x and update normally when PaperMC cuts a release.
 
 MineLink is an independent project and isn't affiliated with Minehut, MineKeep, PaperMC, or Mojang.
 
@@ -28,11 +28,17 @@ You'll need Velocity 3.4+ (Java 17+) or Velocity 4.x (Java 25); MineLink compile
 
 1. Download the latest `minelink-<version>.jar` release (or build it from source) and drop it into `plugins/`.
 2. Remove any `-Dmojang.sessionserver` flag from your startup script. If that property is already set at boot, the plugin leaves it alone and logs a warning instead of fighting your launch flags.
-3. In `velocity.toml`, keep `online-mode = true`. If you accept Minehut players alongside MineKeep, turn on `haproxy-protocol = true` in `velocity.toml` and enable PROXY protocol in MineKeep's panel too—Minehut requires it, and Velocity applies it to every incoming connection. Firewall the Velocity listener so only trusted Minehut and MineKeep ingress can reach it; anyone connecting directly to an exposed PROXY-protocol port can spoof player IPs.
+3. In `velocity.toml`, keep `online-mode = true`. If you accept Minehut players alongside MineKeep, turn on `haproxy-protocol = true` in `velocity.toml` and enable PROXY protocol in MineKeep's panel too—Minehut requires it, and Velocity applies it to every incoming connection. Firewall the Velocity listener so only trusted Minehut and MineKeep ingress can reach it; anyone connecting directly to an exposed PROXY-protocol port can spoof player IPs. With `haproxy-protocol = true`, players connecting straight to your IP are rejected; to accept them too, enable the [direct bridge](#direct-mojang-connections-under-haproxy-protocol--true).
 4. Start Velocity. On first boot, a default `plugins/minelink/config.toml` is created and the log prints:
 
 ```text
 MineLink v<version> active on 127.0.0.1:<port> (order=minehut -> minekeep)
+```
+
+With the direct bridge enabled, a second line follows:
+
+```text
+Direct PROXY v2 bridge listening on 0.0.0.0:25566 -> 127.0.0.1:25577
 ```
 
 ## Configuration
@@ -60,6 +66,9 @@ bind = "0.0.0.0:25566"
 | `upstream-timeout-ms` | `3500` | `100`–`20000` | Per-upstream HTTP timeout in milliseconds before that call fails. |
 | `stagger-ms` | `250` | `0`–`20000` | Wait before firing the next upstream while the current one is still in flight (`0` queries all upstreams at once). |
 | `deadline-ms` | `4500` | `100`–`20000` | Hard ceiling for the whole login check; keep it at or above `upstream-timeout-ms` so the deadline doesn't cut off a single request early. |
+| `direct-bridge.enabled` | `false` | Boolean | Starts the direct PROXY v2 bridge (see below). |
+| `direct-bridge.bind` | `"0.0.0.0:25566"` | `host:port`, port `1`–`65535` | Address direct players connect to. |
+| `direct-bridge.target` | Velocity's bound port on loopback | `host:port` | Where the bridge forwards connections; set it if Velocity's bound address can't be detected. |
 
 ### Direct Mojang connections under `haproxy-protocol = true`
 
@@ -78,11 +87,12 @@ bind = "0.0.0.0:25566"
 
 - Keep Velocity's main port firewalled to Minehut, MineKeep, and `127.0.0.1` so nobody can spoof PROXY headers directly.
 - Expose only `direct-bridge.bind` to direct players—the bridge always generates a fresh PROXY v2 header from the actual TCP peer IP.
-- Reloading with `/minelink reload` leaves the bridge running without disconnecting players if `[direct-bridge]` settings haven't changed.
+- Add `mojang` to `order` when you enable the bridge. If it's missing, MineLink logs a warning, and direct players fail authentication unless another upstream verifies them.
+- Reloading with `/minelink reload` leaves the bridge running without disconnecting players if `[direct-bridge]` settings haven't changed. Changing `bind` or `target` restarts the bridge and drops connections already open through it; setting `enabled = false` stops it.
 
 ### Custom upstreams
 
-`minehut`, `minekeep`, and `mojang` are built in (`mojang` stays off by default because Minehut and MineKeep forbid bypassing their proxies). If an upstream ever changes its endpoint—or your setup allows another session server—add or override it under `[upstreams]` and list its ID in `order`:
+`minehut`, `minekeep`, and `mojang` are built in. `mojang` (`https://sessionserver.mojang.com/session/minecraft/hasJoined`) is only queried when you list it in `order`, which the default config doesn't, because Minehut and MineKeep forbid bypassing their proxies; check your host's rules before enabling it. If an upstream ever changes its endpoint—or your setup allows another session server—add or override it under `[upstreams]` and list its ID in `order`:
 
 ```toml
 order = ["minehut", "custom", "minekeep"]
@@ -99,10 +109,12 @@ Edit `config.toml` and run `/minelink reload` (or `/velocity reload`) to apply c
 
 Both subcommands require `minelink.admin` (or the proxy console) and support tab completion:
 
-- `/minelink` or `/minelink status`: prints the version, whether the hook is active, the loopback port, upstream order, and current timeouts. It also flags when `online-mode` is off or an external `-Dmojang.sessionserver` property blocked startup.
-- `/minelink reload`: rereads `plugins/minelink/config.toml` on the fly.
+- `/minelink` or `/minelink status`: prints the version, whether the hook is active, the loopback port, upstream order, current timeouts, and the direct bridge state (`bind → target` with its active connection count, `Disabled`, or the startup error). It also flags when `online-mode` is off or an external `-Dmojang.sessionserver` property blocked startup.
+- `/minelink reload`: rereads `plugins/minelink/config.toml` on the fly, applies `[direct-bridge]` changes, and prints any config warnings or bridge startup errors.
 
 When a join fails with an upstream error, the log prints `Session verification failed (<summary>)` naming each upstream and its reason (`timeout`, `status <code>`, `invalid 200 profile body`, `deadline`, or `not reached`). Seeing `not reached` means `deadline-ms` expired before MineLink got to that network—raise `deadline-ms` or lower `stagger-ms` if an earlier upstream is consistently slow. If every player sees "online mode only," every configured upstream returned `204`.
+
+If the bridge can't start, the log prints `Failed to start direct PROXY v2 bridge on <bind>: <reason>` (usually the port is already in use), or `Failed to resolve direct bridge target` when Velocity's bound address is unavailable. In that case, set `direct-bridge.target` explicitly.
 
 ## Building from source
 
