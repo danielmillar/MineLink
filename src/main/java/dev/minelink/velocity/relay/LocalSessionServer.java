@@ -11,11 +11,14 @@ import java.net.URLDecoder;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.SecureRandom;
+import java.util.ArrayList;
 import java.util.HexFormat;
+import java.util.List;
 import java.util.Objects;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
@@ -37,6 +40,7 @@ public final class LocalSessionServer implements AutoCloseable {
     private final String expectedPath;
     private final byte[] expectedPathBytes;
     private final int port;
+    private final AtomicBoolean ipParamWarned = new AtomicBoolean(false);
 
     public LocalSessionServer(
         Supplier<MineLinkConfig> configSupplier,
@@ -93,6 +97,10 @@ public final class LocalSessionServer implements AutoCloseable {
         return "http://127.0.0.1:" + port + expectedPath;
     }
 
+    public void resetIpParamWarning() {
+        ipParamWarned.set(false);
+    }
+
     @Override
     public void close() {
         server.stop(0);
@@ -126,6 +134,7 @@ public final class LocalSessionServer implements AutoCloseable {
             String safeUsername = sanitizeForLog(username);
             long startNanos = System.nanoTime();
             MineLinkConfig config = configSupplier.get();
+            warnIfUnstrippedIpParam(rawQuery, config);
             relay.fanOut(config.orderedUpstreams(), rawQuery, config)
                 .whenCompleteAsync((result, throwable) -> {
                     long elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos);
@@ -199,6 +208,25 @@ public final class LocalSessionServer implements AutoCloseable {
             } catch (IOException ignored) {
                 exchange.close();
             }
+        }
+    }
+
+    private void warnIfUnstrippedIpParam(String rawQuery, MineLinkConfig config) {
+        if (ipParamWarned.get() || !HasJoinedRelay.hasIpParam(rawQuery)) {
+            return;
+        }
+        List<String> affected = new ArrayList<>(2);
+        for (String id : config.order()) {
+            if (("minehut".equals(id) || "minekeep".equals(id))
+                && !config.stripIpUpstreams().contains(id)) {
+                affected.add(id);
+            }
+        }
+        if (!affected.isEmpty() && ipParamWarned.compareAndSet(false, true)) {
+            logger.warn(
+                "Velocity is sending &ip= (prevent-client-proxy-connections = true) to {}, which can cause valid players to fail authentication with 204. Either set prevent-client-proxy-connections = false in velocity.toml or add strip-ip-upstreams = [\"minehut\", \"minekeep\"] in plugins/minelink/config.toml.",
+                String.join(", ", affected)
+            );
         }
     }
 

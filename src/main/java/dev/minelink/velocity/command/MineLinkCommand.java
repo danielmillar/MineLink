@@ -321,6 +321,26 @@ public final class MineLinkCommand implements SimpleCommand {
         }
         source.sendMessage(onlineLine.build());
 
+        if (!config.stripIpUpstreams().isEmpty()) {
+            source.sendMessage(field("Strip IP", String.join(", ", config.stripIpUpstreams())));
+        }
+
+        List<HasJoinedRelay.DemotedUpstream> demoted = plugin.demotedUpstreams();
+        if (!demoted.isEmpty()) {
+            TextComponent.Builder demotedLine = Component.text()
+                .append(Component.text("Demoted: ", MUTED));
+            for (int i = 0; i < demoted.size(); i++) {
+                if (i > 0) {
+                    demotedLine.append(Component.text(", ", DIM));
+                }
+                HasJoinedRelay.DemotedUpstream d = demoted.get(i);
+                long secsLeft = Math.max(1L, (d.remainingMs() + 999L) / 1000L);
+                demotedLine.append(Component.text(d.id(), WARN));
+                demotedLine.append(Component.text(" (" + secsLeft + "s left)", MUTED));
+            }
+            source.sendMessage(demotedLine.build());
+        }
+
         source.sendMessage(Component.text()
             .append(Component.text("Timeout: ", MUTED))
             .append(Component.text(config.upstreamTimeoutMs() + "ms", VALUE))
@@ -382,11 +402,25 @@ public final class MineLinkCommand implements SimpleCommand {
             InetSocketAddress bound = plugin.directBridgeBoundAddress();
             InetSocketAddress target = plugin.directBridgeTargetAddress();
             int active = plugin.directBridgeActiveConnections();
-            source.sendMessage(Component.text()
+            int maxConn = plugin.directBridgeMaxConnections();
+            int maxPerIp = plugin.directBridgeMaxConnectionsPerIp();
+            long rejected = plugin.directBridgeRejectedConnections();
+            TextComponent.Builder bridgeLine = Component.text()
                 .append(Component.text("Direct bridge: ", MUTED))
                 .append(Component.text(formatAddress(bound) + " → " + formatAddress(target), VALUE))
-                .append(Component.text(" (" + active + " active)", MUTED))
-                .build());
+                .append(Component.text(" (", MUTED))
+                .append(Component.text(maxConn > 0 ? active + "/" + maxConn + " active" : active + " active", MUTED));
+            if (maxPerIp > 0) {
+                bridgeLine.append(Component.text(", " + maxPerIp + "/IP", MUTED));
+            } else if (maxConn == 0) {
+                bridgeLine.append(Component.text(", unlimited", MUTED));
+            }
+            if (rejected > 0) {
+                bridgeLine.append(Component.text(", ", MUTED));
+                bridgeLine.append(Component.text(rejected + " rejected", WARN));
+            }
+            bridgeLine.append(Component.text(")", MUTED));
+            source.sendMessage(bridgeLine.build());
             if (bridgeError != null) {
                 source.sendMessage(Component.text()
                     .append(Component.text("Direct bridge error: ", MUTED))

@@ -8,6 +8,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
+import dev.minelink.velocity.config.DirectBridgeConfig;
 import dev.minelink.velocity.config.MineLinkConfig;
 import java.io.BufferedReader;
 import java.io.IOException;
@@ -24,8 +25,10 @@ import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
@@ -38,7 +41,6 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
 import org.slf4j.helpers.MessageFormatter;
 
 class LocalSessionServerTest {
@@ -57,6 +59,7 @@ class LocalSessionServerTest {
     private Map<String, MockHandler> handlers;
     private Map<String, List<String>> hits;
     private List<String> arrivalOrder;
+    private List<String> warnLogs;
     private byte[] profileBytes;
     private String mockBase;
 
@@ -68,6 +71,7 @@ class LocalSessionServerTest {
         handlers = new ConcurrentHashMap<>();
         hits = new ConcurrentHashMap<>();
         arrivalOrder = new CopyOnWriteArrayList<>();
+        warnLogs = new CopyOnWriteArrayList<>();
 
         mockExecutor = Executors.newCachedThreadPool(r -> {
             Thread t = new Thread(r, "mock-upstream");
@@ -102,7 +106,7 @@ class LocalSessionServerTest {
         localServer = new LocalSessionServer(
             configRef::get,
             relay,
-            LoggerFactory.getLogger(LocalSessionServerTest.class)
+            capturingWarnLogger(warnLogs)
         );
         localServer.start();
         velocityClient = HttpClient.newHttpClient();
@@ -117,15 +121,24 @@ class LocalSessionServerTest {
     }
 
     private MineLinkConfig config(List<String> order) {
+        return config(order, Set.of());
+    }
+
+    private MineLinkConfig config(List<String> order, Set<String> stripIpUpstreams) {
         return new MineLinkConfig(
             Map.of(
                 "minehut", new Upstream("minehut", mockBase + "/minehut/mitm/proxy/session/minecraft/hasJoined"),
-                "minekeep", new Upstream("minekeep", mockBase + "/minekeep/session/minecraft/hasJoined")
+                "minekeep", new Upstream("minekeep", mockBase + "/minekeep/session/minecraft/hasJoined"),
+                "mojang", new Upstream("mojang", mockBase + "/mojang/session/minecraft/hasJoined")
             ),
             order,
+            stripIpUpstreams,
             1000,
             250,
-            2000
+            2000,
+            3,
+            30_000,
+            DirectBridgeConfig.disabled()
         );
     }
 
@@ -245,7 +258,7 @@ class LocalSessionServerTest {
     @Test
     void invokesOnMatchBeforeHttpResponseAndLogsDebugWithoutLeakingSecretPath() throws Exception {
         List<String> infoLogs = new CopyOnWriteArrayList<>();
-        Logger capturingLogger = capturingInfoLogger(infoLogs);
+        Logger capturingLogger = capturingLogger(infoLogs, new CopyOnWriteArrayList<>());
         AtomicBoolean debug = new AtomicBoolean(false);
         AtomicReference<HasJoinedRelay.Result.Match> seenMatch = new AtomicReference<>();
 
@@ -307,28 +320,76 @@ class LocalSessionServerTest {
         }
     }
 
-    private static Logger capturingInfoLogger(List<String> infoMessages) {
+    @Test
+    void logsOneTimeWarningWhenIpParamSentToUnstrippedMitmUpstreamsAndResetsOnReload() throws Exception {
+        // Without &ip=: no warning.
+        assertEquals(204, getHasJoined("username=Notch&serverId=1").statusCode());
+        assertTrue(warnLogs.isEmpty());
+
+        // With &ip= and unstripped minehut/minekeep: warns exactly once across repeated logins.
+        assertEquals(204, getHasJoined("username=Notch&serverId=2&ip=203.0.113.9").statusCode());
+        assertEquals(204, getHasJoined("username=Notch&serverId=3&ip=203.0.113.10").statusCode());
+        assertEquals(1, warnLogs.size());
+        assertTrue(warnLogs.get(0).contains("minehut, minekeep"), warnLogs.get(0));
+        assertTrue(warnLogs.get(0).contains("prevent-client-proxy-connections"), warnLogs.get(0));
+        assertTrue(warnLogs.get(0).contains("strip-ip-upstreams"), warnLogs.get(0));
+
+        // Resetting on reload allows the warning to fire once again if still unstripped.
+        localServer.resetIpParamWarning();
+        assertEquals(204, getHasJoined("username=Notch&serverId=4&ip=203.0.113.11").statusCode());
+        assertEquals(204, getHasJoined("username=Notch&serverId=5&ip=203.0.113.12").statusCode());
+        assertEquals(2, warnLogs.size());
+
+        // Configuring strip-ip-upstreams for minehut and minekeep suppresses the warning after reload.
+        warnLogs.clear();
+        configRef.set(config(List.of("minehut", "minekeep", "mojang"), Set.of("minehut", "minekeep")));
+        localServer.resetIpParamWarning();
+        assertEquals(204, getHasJoined("username=Notch&serverId=6&ip=203.0.113.13").statusCode());
+        assertTrue(warnLogs.isEmpty(), "Expected no warning when strip-ip-upstreams covers MITM upstreams: " + warnLogs);
+
+        // Order containing only mojang also produces no warning.
+        configRef.set(config(List.of("mojang"), Set.of()));
+        localServer.resetIpParamWarning();
+        assertEquals(204, getHasJoined("username=Notch&serverId=7&ip=203.0.113.14").statusCode());
+        assertTrue(warnLogs.isEmpty());
+    }
+
+    private static Logger capturingWarnLogger(List<String> warnings) {
+        return capturingLogger(new CopyOnWriteArrayList<>(), warnings);
+    }
+
+    private static Logger capturingLogger(List<String> infoMessages, List<String> warnings) {
         return (Logger) Proxy.newProxyInstance(
             Logger.class.getClassLoader(),
             new Class<?>[] {Logger.class},
             (proxy, method, args) -> {
                 if ("info".equals(method.getName()) && args != null && args.length >= 1 && args[0] instanceof String fmt) {
-                    if (args.length == 1) {
-                        infoMessages.add(fmt);
-                    } else if (args.length == 2 && args[1] instanceof Object[] arr) {
-                        infoMessages.add(MessageFormatter.arrayFormat(fmt, arr).getMessage());
-                    } else {
-                        Object[] rest = new Object[args.length - 1];
-                        System.arraycopy(args, 1, rest, 0, rest.length);
-                        infoMessages.add(MessageFormatter.arrayFormat(fmt, rest).getMessage());
-                    }
+                    infoMessages.add(formatMessage(fmt, args));
                     return null;
                 }
-                if (method.getReturnType() == boolean.class) {
+                if ("warn".equals(method.getName()) && args != null && args.length >= 1 && args[0] instanceof String fmt) {
+                    warnings.add(formatMessage(fmt, args));
+                    return null;
+                }
+                Class<?> rt = method.getReturnType();
+                if (rt == boolean.class) {
                     return true;
+                }
+                if (rt == String.class) {
+                    return "test";
                 }
                 return null;
             }
         );
+    }
+
+    private static String formatMessage(String fmt, Object[] args) {
+        if (args.length == 1) {
+            return fmt;
+        }
+        if (args.length == 2 && args[1] instanceof Object[] arr) {
+            return MessageFormatter.arrayFormat(fmt, arr).getMessage();
+        }
+        return MessageFormatter.arrayFormat(fmt, Arrays.copyOfRange(args, 1, args.length)).getMessage();
     }
 }

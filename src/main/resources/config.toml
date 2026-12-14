@@ -2,7 +2,10 @@ order = ["minehut", "minekeep"]
 upstream-timeout-ms = 3500
 stagger-ms = 250
 deadline-ms = 4500
+demote-after-failures = 3
+demote-cooldown-ms = 30000
 debug = false
+# strip-ip-upstreams = ["minehut", "minekeep"]
 
 [upstreams]
 minehut = "https://api.minehut.com/mitm/proxy/session/minecraft/hasJoined"
@@ -11,3 +14,5 @@ minekeep = "https://sessionserver.minekeep.net/session/minecraft/hasJoined"
 [direct-bridge]
 enabled = false
 bind = "0.0.0.0:25566"
+max-connections = 1024
+max-connections-per-ip = 16

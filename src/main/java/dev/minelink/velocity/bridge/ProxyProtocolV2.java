@@ -75,7 +75,7 @@ public final class ProxyProtocolV2 {
         return header;
     }
 
-    private static byte[] toIpv4OrNull(InetAddress addr) {
+    static byte[] toIpv4OrNull(InetAddress addr) {
         if (addr instanceof Inet4Address) {
             return addr.getAddress();
         }

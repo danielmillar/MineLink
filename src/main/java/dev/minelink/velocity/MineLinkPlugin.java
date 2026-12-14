@@ -123,7 +123,7 @@ public final class MineLinkPlugin {
         }
 
         try {
-            HasJoinedRelay newRelay = new HasJoinedRelay(upstreamMetrics);
+            HasJoinedRelay newRelay = new HasJoinedRelay(upstreamMetrics, logger);
             this.relay = newRelay;
             LocalSessionServer newServer = new LocalSessionServer(
                 configRef::get,
@@ -233,6 +233,14 @@ public final class MineLinkPlugin {
             });
             configRef.set(reloaded);
             debugEnabled.set(reloaded.debug());
+            LocalSessionServer server = this.sessionServer;
+            if (server != null) {
+                server.resetIpParamWarning();
+            }
+            HasJoinedRelay currentRelay = this.relay;
+            if (currentRelay != null && reloaded.demoteAfterFailures() == 0) {
+                currentRelay.clearDemotions();
+            }
             if (status == Status.ACTIVE) {
                 String bridgeErr = reconcileDirectBridge(reloaded.directBridge());
                 if (bridgeErr != null) {
@@ -279,6 +287,29 @@ public final class MineLinkPlugin {
     public int directBridgeActiveConnections() {
         DirectProxyBridge bridge = this.directBridge;
         return bridge != null ? bridge.activeConnections() : 0;
+    }
+
+    public long directBridgeRejectedConnections() {
+        DirectProxyBridge bridge = this.directBridge;
+        return bridge != null ? bridge.rejectedConnections() : 0L;
+    }
+
+    public int directBridgeMaxConnections() {
+        DirectProxyBridge bridge = this.directBridge;
+        return bridge != null ? bridge.maxConnections() : configRef.get().directBridge().maxConnections();
+    }
+
+    public int directBridgeMaxConnectionsPerIp() {
+        DirectProxyBridge bridge = this.directBridge;
+        return bridge != null ? bridge.maxConnectionsPerIp() : configRef.get().directBridge().maxConnectionsPerIp();
+    }
+
+    public List<HasJoinedRelay.DemotedUpstream> demotedUpstreams() {
+        HasJoinedRelay currentRelay = this.relay;
+        if (currentRelay == null) {
+            return List.of();
+        }
+        return currentRelay.demotedUpstreams(configRef.get());
     }
 
     public String directBridgeError() {
@@ -415,8 +446,18 @@ public final class MineLinkPlugin {
             }
 
             if (directBridge != null
-                && nextConfig.equals(activeBridgeConfig)
+                && nextConfig.sameEndpoints(activeBridgeConfig)
                 && target.equals(directBridge.targetAddress())) {
+                if (nextConfig.maxConnections() != activeBridgeConfig.maxConnections()
+                    || nextConfig.maxConnectionsPerIp() != activeBridgeConfig.maxConnectionsPerIp()) {
+                    directBridge.updateLimits(nextConfig.maxConnections(), nextConfig.maxConnectionsPerIp());
+                    activeBridgeConfig = nextConfig;
+                    logger.info(
+                        "Updated direct PROXY v2 bridge limits (max-connections={}, max-connections-per-ip={})",
+                        formatLimit(nextConfig.maxConnections()),
+                        formatLimit(nextConfig.maxConnectionsPerIp())
+                    );
+                }
                 directBridgeError = null;
                 return null;
             }
@@ -428,7 +469,13 @@ public final class MineLinkPlugin {
             }
 
             try {
-                DirectProxyBridge started = new DirectProxyBridge(bind, target, logger);
+                DirectProxyBridge started = new DirectProxyBridge(
+                    bind,
+                    target,
+                    nextConfig.maxConnections(),
+                    nextConfig.maxConnectionsPerIp(),
+                    logger
+                );
                 started.start();
                 directBridge = started;
                 activeBridgeConfig = nextConfig;
@@ -492,6 +539,10 @@ public final class MineLinkPlugin {
             return new InetSocketAddress(loopback, bound.getPort());
         }
         return bound;
+    }
+
+    private static String formatLimit(int limit) {
+        return limit == 0 ? "unlimited" : Integer.toString(limit);
     }
 
     private static String formatSocketAddress(InetSocketAddress address) {
