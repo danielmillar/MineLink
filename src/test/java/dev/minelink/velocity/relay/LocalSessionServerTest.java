@@ -2,6 +2,9 @@ package dev.minelink.velocity.relay;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
@@ -11,6 +14,7 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.io.OutputStream;
+import java.lang.reflect.Proxy;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.Socket;
@@ -22,16 +26,20 @@ import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.slf4j.helpers.MessageFormatter;
 
 class LocalSessionServerTest {
 
@@ -232,5 +240,95 @@ class LocalSessionServerTest {
 
         assertEquals(10, hits.get("minehut").size());
         assertEquals(10, hits.get("minekeep").size());
+    }
+
+    @Test
+    void invokesOnMatchBeforeHttpResponseAndLogsDebugWithoutLeakingSecretPath() throws Exception {
+        List<String> infoLogs = new CopyOnWriteArrayList<>();
+        Logger capturingLogger = capturingInfoLogger(infoLogs);
+        AtomicBoolean debug = new AtomicBoolean(false);
+        AtomicReference<HasJoinedRelay.Result.Match> seenMatch = new AtomicReference<>();
+
+        try (LocalSessionServer customServer = new LocalSessionServer(
+            configRef::get,
+            relay,
+            capturingLogger,
+            debug::get,
+            seenMatch::set
+        )) {
+            customServer.start();
+            String secretSegment = URI.create(customServer.sessionServerUrl()).getRawPath().split("/")[1];
+
+            handlers.put("minekeep", ex -> sendBytes(ex, 200, profileBytes));
+            HttpResponse<byte[]> resOff = velocityClient.send(
+                HttpRequest.newBuilder(URI.create(customServer.sessionServerUrl() + "?username=Notch&serverId=s1"))
+                    .GET().build(),
+                HttpResponse.BodyHandlers.ofByteArray()
+            );
+            assertEquals(200, resOff.statusCode());
+            assertNotNull(seenMatch.get(), "onMatch must run before HTTP 200 completes");
+            assertEquals("minekeep", seenMatch.get().upstream());
+            assertEquals(UUID.fromString("069a79f4-44e9-4726-a5be-fca90e38aaf5"), seenMatch.get().playerId());
+            assertTrue(infoLogs.isEmpty(), "Debug logging should be silent when disabled");
+
+            debug.set(true);
+            HttpResponse<byte[]> resOn = velocityClient.send(
+                HttpRequest.newBuilder(URI.create(customServer.sessionServerUrl() + "?username=Notch%0AEvil&serverId=s2"))
+                    .GET().build(),
+                HttpResponse.BodyHandlers.ofByteArray()
+            );
+            assertEquals(200, resOn.statusCode());
+            assertTrue(infoLogs.stream().anyMatch(m -> m.contains("username=Notch?Evil") && m.contains("verified via minekeep")));
+
+            handlers.remove("minekeep");
+            HttpResponse<byte[]> noMatch = velocityClient.send(
+                HttpRequest.newBuilder(URI.create(customServer.sessionServerUrl() + "?username=Notch&serverId=s3"))
+                    .GET().build(),
+                HttpResponse.BodyHandlers.ofByteArray()
+            );
+            assertEquals(204, noMatch.statusCode());
+            assertTrue(infoLogs.stream().anyMatch(m -> m.contains("username=Notch") && m.contains("no match (204")));
+
+            handlers.put("minekeep", ex -> {
+                ex.sendResponseHeaders(502, -1);
+                ex.close();
+            });
+            HttpResponse<byte[]> failed = velocityClient.send(
+                HttpRequest.newBuilder(URI.create(customServer.sessionServerUrl() + "?username=Notch&serverId=s4"))
+                    .GET().build(),
+                HttpResponse.BodyHandlers.ofByteArray()
+            );
+            assertEquals(503, failed.statusCode());
+            assertTrue(infoLogs.stream().anyMatch(m -> m.contains("username=Notch") && m.contains("failed (")));
+
+            for (String log : infoLogs) {
+                assertFalse(log.contains(secretSegment), "Secret token leaked in log: " + log);
+            }
+        }
+    }
+
+    private static Logger capturingInfoLogger(List<String> infoMessages) {
+        return (Logger) Proxy.newProxyInstance(
+            Logger.class.getClassLoader(),
+            new Class<?>[] {Logger.class},
+            (proxy, method, args) -> {
+                if ("info".equals(method.getName()) && args != null && args.length >= 1 && args[0] instanceof String fmt) {
+                    if (args.length == 1) {
+                        infoMessages.add(fmt);
+                    } else if (args.length == 2 && args[1] instanceof Object[] arr) {
+                        infoMessages.add(MessageFormatter.arrayFormat(fmt, arr).getMessage());
+                    } else {
+                        Object[] rest = new Object[args.length - 1];
+                        System.arraycopy(args, 1, rest, 0, rest.length);
+                        infoMessages.add(MessageFormatter.arrayFormat(fmt, rest).getMessage());
+                    }
+                    return null;
+                }
+                if (method.getReturnType() == boolean.class) {
+                    return true;
+                }
+                return null;
+            }
+        );
     }
 }

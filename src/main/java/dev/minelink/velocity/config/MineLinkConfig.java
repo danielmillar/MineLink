@@ -25,7 +25,8 @@ public record MineLinkConfig(
     int upstreamTimeoutMs,
     int staggerMs,
     int deadlineMs,
-    DirectBridgeConfig directBridge
+    DirectBridgeConfig directBridge,
+    boolean debug
 ) {
 
     public static final Map<String, Upstream> BUILTIN_UPSTREAMS;
@@ -36,6 +37,7 @@ public record MineLinkConfig(
         "upstream-timeout-ms",
         "stagger-ms",
         "deadline-ms",
+        "debug",
         "upstreams",
         "direct-bridge"
     );
@@ -75,11 +77,22 @@ public record MineLinkConfig(
         int staggerMs,
         int deadlineMs
     ) {
-        this(upstreams, order, upstreamTimeoutMs, staggerMs, deadlineMs, DirectBridgeConfig.disabled());
+        this(upstreams, order, upstreamTimeoutMs, staggerMs, deadlineMs, DirectBridgeConfig.disabled(), false);
+    }
+
+    public MineLinkConfig(
+        Map<String, Upstream> upstreams,
+        List<String> order,
+        int upstreamTimeoutMs,
+        int staggerMs,
+        int deadlineMs,
+        DirectBridgeConfig directBridge
+    ) {
+        this(upstreams, order, upstreamTimeoutMs, staggerMs, deadlineMs, directBridge, false);
     }
 
     public static MineLinkConfig defaults() {
-        return new MineLinkConfig(BUILTIN_UPSTREAMS, DEFAULT_ORDER, 3500, 250, 4500, DirectBridgeConfig.disabled());
+        return new MineLinkConfig(BUILTIN_UPSTREAMS, DEFAULT_ORDER, 3500, 250, 4500, DirectBridgeConfig.disabled(), false);
     }
 
     public List<Upstream> orderedUpstreams() {
@@ -207,6 +220,7 @@ public record MineLinkConfig(
         int upstreamTimeoutMs = getInt(toml, "upstream-timeout-ms", 3500, 100, 20_000);
         int staggerMs = getInt(toml, "stagger-ms", 250, 0, 20_000);
         int deadlineMs = getInt(toml, "deadline-ms", 4500, 100, 20_000);
+        boolean debug = getBoolean(toml, "debug", false);
 
         if (deadlineMs < upstreamTimeoutMs) {
             warn.accept(
@@ -222,7 +236,7 @@ public record MineLinkConfig(
             );
         }
 
-        return new MineLinkConfig(upstreams, order, upstreamTimeoutMs, staggerMs, deadlineMs, directBridge);
+        return new MineLinkConfig(upstreams, order, upstreamTimeoutMs, staggerMs, deadlineMs, directBridge, debug);
     }
 
     private static DirectBridgeConfig parseDirectBridge(Toml toml, Consumer<String> warn) {
@@ -408,5 +422,21 @@ public record MineLinkConfig(
             );
         }
         return raw.intValue();
+    }
+
+    private static boolean getBoolean(Toml toml, String key, boolean def) {
+        if (!toml.contains(key)) {
+            return def;
+        }
+        Boolean raw;
+        try {
+            raw = toml.getBoolean(key);
+        } catch (ClassCastException e) {
+            throw new IllegalArgumentException(key + " must be a boolean", e);
+        }
+        if (raw == null) {
+            throw new IllegalArgumentException(key + " must be a boolean");
+        }
+        return raw;
     }
 }

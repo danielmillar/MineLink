@@ -15,7 +15,10 @@ import java.util.HexFormat;
 import java.util.Objects;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.BooleanSupplier;
+import java.util.function.Consumer;
 import java.util.function.Supplier;
 import org.slf4j.Logger;
 
@@ -29,6 +32,8 @@ public final class LocalSessionServer implements AutoCloseable {
     private final HasJoinedRelay relay;
     private final Logger logger;
     private final Supplier<MineLinkConfig> configSupplier;
+    private final BooleanSupplier debugSupplier;
+    private final Consumer<HasJoinedRelay.Result.Match> onMatch;
     private final String expectedPath;
     private final byte[] expectedPathBytes;
     private final int port;
@@ -38,9 +43,21 @@ public final class LocalSessionServer implements AutoCloseable {
         HasJoinedRelay relay,
         Logger logger
     ) throws IOException {
+        this(configSupplier, relay, logger, () -> configSupplier.get().debug(), match -> {});
+    }
+
+    public LocalSessionServer(
+        Supplier<MineLinkConfig> configSupplier,
+        HasJoinedRelay relay,
+        Logger logger,
+        BooleanSupplier debugSupplier,
+        Consumer<HasJoinedRelay.Result.Match> onMatch
+    ) throws IOException {
         this.configSupplier = Objects.requireNonNull(configSupplier, "configSupplier");
         this.relay = Objects.requireNonNull(relay, "relay");
         this.logger = Objects.requireNonNull(logger, "logger");
+        this.debugSupplier = Objects.requireNonNull(debugSupplier, "debugSupplier");
+        this.onMatch = Objects.requireNonNull(onMatch, "onMatch");
 
         byte[] tokenBytes = new byte[16];
         new SecureRandom().nextBytes(tokenBytes);
@@ -100,19 +117,43 @@ public final class LocalSessionServer implements AutoCloseable {
             }
 
             String rawQuery = exchange.getRequestURI().getRawQuery();
-            if (!hasRequiredParams(rawQuery)) {
+            String username = extractValidatedUsername(rawQuery);
+            if (username == null) {
                 sendEmpty(exchange, 400);
                 return;
             }
 
+            String safeUsername = sanitizeForLog(username);
+            long startNanos = System.nanoTime();
             MineLinkConfig config = configSupplier.get();
             relay.fanOut(config.orderedUpstreams(), rawQuery, config)
                 .whenCompleteAsync((result, throwable) -> {
+                    long elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos);
+                    boolean debug = debugSupplier.getAsBoolean();
                     try {
                         if (throwable != null) {
                             logger.warn("Session verification failed: {}", throwable.getMessage());
+                            if (debug) {
+                                logger.info(
+                                    "[debug] hasJoined username={} failed ({}, {}ms)",
+                                    safeUsername,
+                                    throwable.getMessage(),
+                                    elapsedMs
+                                );
+                            }
                             sendEmpty(exchange, 503);
                         } else if (result instanceof HasJoinedRelay.Result.Match match) {
+                            // Record attribution before writing the 200 response so it is guaranteed
+                            // visible by the time Velocity fires LoginEvent / PostLoginEvent.
+                            onMatch.accept(match);
+                            if (debug) {
+                                logger.info(
+                                    "[debug] hasJoined username={} verified via {} ({}ms)",
+                                    safeUsername,
+                                    match.upstream(),
+                                    elapsedMs
+                                );
+                            }
                             byte[] body = match.body();
                             exchange.getResponseHeaders().set("Content-Type", "application/json; charset=utf-8");
                             exchange.getResponseHeaders().set("Cache-Control", "no-store");
@@ -122,10 +163,25 @@ public final class LocalSessionServer implements AutoCloseable {
                                 out.write(body);
                             }
                         } else if (result instanceof HasJoinedRelay.Result.NoMatch) {
+                            if (debug) {
+                                logger.info(
+                                    "[debug] hasJoined username={} no match (204, {}ms)",
+                                    safeUsername,
+                                    elapsedMs
+                                );
+                            }
                             sendEmpty(exchange, 204);
                         } else if (result instanceof HasJoinedRelay.Result.Error err) {
                             // Velocity treats 204 as "online mode only" and non-200/204 as "authentication servers are down".
                             logger.warn("Session verification failed ({})", err.summary());
+                            if (debug) {
+                                logger.info(
+                                    "[debug] hasJoined username={} failed ({}, {}ms)",
+                                    safeUsername,
+                                    err.summary(),
+                                    elapsedMs
+                                );
+                            }
                             sendEmpty(exchange, 503);
                         }
                     } catch (Exception e) {
@@ -152,9 +208,9 @@ public final class LocalSessionServer implements AutoCloseable {
         exchange.close();
     }
 
-    private static boolean hasRequiredParams(String rawQuery) {
+    private static String extractValidatedUsername(String rawQuery) {
         if (rawQuery == null || rawQuery.isEmpty()) {
-            return false;
+            return null;
         }
         String username = null;
         String serverId = null;
@@ -171,7 +227,7 @@ public final class LocalSessionServer implements AutoCloseable {
                 key = URLDecoder.decode(rawKey, StandardCharsets.UTF_8);
                 val = URLDecoder.decode(rawVal, StandardCharsets.UTF_8);
             } catch (IllegalArgumentException e) {
-                return false;
+                return null;
             }
             if ("username".equals(key) && username == null) {
                 username = val;
@@ -179,7 +235,17 @@ public final class LocalSessionServer implements AutoCloseable {
                 serverId = val;
             }
         }
-        return username != null && !username.isEmpty() && username.length() <= MAX_PARAM_LENGTH
+        boolean valid = username != null && !username.isEmpty() && username.length() <= MAX_PARAM_LENGTH
             && serverId != null && !serverId.isEmpty() && serverId.length() <= MAX_PARAM_LENGTH;
+        return valid ? username : null;
+    }
+
+    private static String sanitizeForLog(String value) {
+        StringBuilder sb = new StringBuilder(value.length());
+        for (int i = 0; i < value.length(); i++) {
+            char c = value.charAt(i);
+            sb.append((c < 0x20 || c == 0x7F) ? '?' : c);
+        }
+        return sb.toString();
     }
 }

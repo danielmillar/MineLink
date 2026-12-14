@@ -38,6 +38,7 @@ class MineLinkConfigTest {
             "https://sessionserver.mojang.com/session/minecraft/hasJoined",
             cfg.upstreams().get("mojang").hasJoinedUrl()
         );
+        assertFalse(cfg.debug());
         assertFalse(cfg.directBridge().enabled());
         assertEquals("0.0.0.0", cfg.directBridge().bindHost());
         assertEquals(25566, cfg.directBridge().bindPort());
@@ -49,6 +50,7 @@ class MineLinkConfigTest {
         List<String> warnings = new ArrayList<>();
         MineLinkConfig cfg = MineLinkConfig.parse("""
             order = ["minehut", "minekeep", "mojang"]
+            debug = true
 
             [direct-bridge]
             enabled = true
@@ -57,6 +59,7 @@ class MineLinkConfigTest {
             """, warnings::add);
 
         assertTrue(warnings.isEmpty());
+        assertTrue(cfg.debug());
         assertEquals(List.of("minehut", "minekeep", "mojang"), cfg.order());
         assertTrue(cfg.directBridge().enabled());
         assertEquals("::", cfg.directBridge().bindHost());
@@ -155,6 +158,9 @@ class MineLinkConfigTest {
             "deadline-ms = 99999",
             "stagger-ms = -1",
             "stagger-ms = \"fast\"",
+            "debug = \"true\"",
+            "debug = 1",
+            "\"debug\" = true",
             "direct-bridge = true",
             "[direct-bridge]\n\"enabled\" = true",
             "[direct-bridge]\nenabled = \"yes\"",

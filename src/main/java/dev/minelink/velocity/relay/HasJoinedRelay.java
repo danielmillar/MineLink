@@ -15,6 +15,8 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
+import java.util.UUID;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
@@ -31,17 +33,39 @@ import java.util.concurrent.atomic.AtomicInteger;
 public final class HasJoinedRelay implements AutoCloseable {
 
     public static final int MAX_PROFILE_BYTES = 64 * 1024;
+    public static final String PROBE_QUERY =
+        "username=MineLinkProbe&serverId=0000000000000000000000000000000000000000";
     private static final String USER_AGENT = "minelink/" + BuildConstants.VERSION;
     private static final byte[] EMPTY_BYTES = new byte[0];
 
     public sealed interface Result permits Result.Match, Result.NoMatch, Result.Error {
-        record Match(String upstream, byte[] body) implements Result {}
+        record Match(String upstream, UUID playerId, String username, byte[] body) implements Result {}
         record NoMatch() implements Result {}
         record Error(String summary) implements Result {}
     }
 
+    public enum ProbeStatus {
+        OK,
+        WARN,
+        FAIL
+    }
+
+    public record ProbeResult(
+        String upstreamId,
+        ProbeStatus status,
+        int httpStatus,
+        String detail,
+        long latencyMs
+    ) {
+        public ProbeResult {
+            Objects.requireNonNull(upstreamId, "upstreamId");
+            Objects.requireNonNull(status, "status");
+            Objects.requireNonNull(detail, "detail");
+        }
+    }
+
     private sealed interface Outcome permits Outcome.Match, Outcome.NoMatch, Outcome.Error {
-        record Match(byte[] body) implements Outcome {}
+        record Match(ProfileValidator.ValidatedProfile profile, byte[] body) implements Outcome {}
         record NoMatch() implements Outcome {}
         record Error(String reason) implements Outcome {}
     }
@@ -53,8 +77,14 @@ public final class HasJoinedRelay implements AutoCloseable {
     private final ExecutorService httpExecutor;
     private final HttpClient httpClient;
     private final ScheduledThreadPoolExecutor scheduler;
+    private final UpstreamMetrics metrics;
 
     public HasJoinedRelay() {
+        this(new UpstreamMetrics());
+    }
+
+    public HasJoinedRelay(UpstreamMetrics metrics) {
+        this.metrics = Objects.requireNonNull(metrics, "metrics");
         AtomicInteger httpIdx = new AtomicInteger(1);
         this.httpExecutor = Executors.newCachedThreadPool(r -> {
             Thread t = new Thread(r, "minelink-upstream-" + httpIdx.getAndIncrement());
@@ -75,6 +105,10 @@ public final class HasJoinedRelay implements AutoCloseable {
         this.scheduler.setRemoveOnCancelPolicy(true);
     }
 
+    public UpstreamMetrics metrics() {
+        return metrics;
+    }
+
     public CompletableFuture<Result> fanOut(List<Upstream> upstreams, String rawQuery, MineLinkConfig config) {
         if (upstreams.isEmpty()) {
             return CompletableFuture.completedFuture(new Result.Error("no upstreams configured"));
@@ -82,6 +116,93 @@ public final class HasJoinedRelay implements AutoCloseable {
         FanOut fanOut = new FanOut(upstreams, rawQuery, config);
         fanOut.start();
         return fanOut.future;
+    }
+
+    /**
+     * Probes each upstream concurrently with a synthetic hasJoined request.
+     * Results are never recorded into live login {@link UpstreamMetrics}.
+     */
+    public CompletableFuture<List<ProbeResult>> probeAll(List<Upstream> upstreams, int timeoutMs) {
+        if (upstreams.isEmpty()) {
+            return CompletableFuture.completedFuture(List.of());
+        }
+        List<CompletableFuture<ProbeResult>> futures = new ArrayList<>(upstreams.size());
+        for (Upstream upstream : upstreams) {
+            futures.add(probe(upstream, timeoutMs));
+        }
+        return CompletableFuture.allOf(futures.toArray(new CompletableFuture<?>[0]))
+            .thenApply(ignored -> {
+                List<ProbeResult> results = new ArrayList<>(futures.size());
+                for (CompletableFuture<ProbeResult> f : futures) {
+                    results.add(f.join());
+                }
+                return List.copyOf(results);
+            });
+    }
+
+    private CompletableFuture<ProbeResult> probe(Upstream upstream, int timeoutMs) {
+        long startNanos = System.nanoTime();
+        URI uri;
+        try {
+            uri = URI.create(upstream.hasJoinedUrl() + "?" + PROBE_QUERY);
+        } catch (IllegalArgumentException e) {
+            return CompletableFuture.completedFuture(
+                new ProbeResult(upstream.id(), ProbeStatus.FAIL, -1, "invalid URI", 0L)
+            );
+        }
+
+        int boundedTimeoutMs = Math.max(1, timeoutMs);
+        HttpRequest request = HttpRequest.newBuilder(uri)
+            .GET()
+            .timeout(Duration.ofMillis(boundedTimeoutMs))
+            .header("User-Agent", USER_AGENT)
+            .header("Accept", "application/json")
+            .build();
+
+        CompletableFuture<HttpResponse<byte[]>> responseFuture =
+            httpClient.sendAsync(request, responseInfo -> cancellingEmptySubscriber());
+
+        AtomicBoolean timedOut = new AtomicBoolean(false);
+        ScheduledFuture<?> bodyTimeout = scheduler.schedule(() -> {
+            timedOut.set(true);
+            responseFuture.cancel(true);
+        }, boundedTimeoutMs, TimeUnit.MILLISECONDS);
+
+        CompletableFuture<ProbeResult> mapped = responseFuture.handle((res, throwable) -> {
+            bodyTimeout.cancel(false);
+            long elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos);
+            if (throwable != null) {
+                Throwable cause = unwrap(throwable);
+                if (cause instanceof CancellationException) {
+                    String reason = timedOut.get() ? "timeout" : "cancelled";
+                    return new ProbeResult(upstream.id(), ProbeStatus.FAIL, -1, reason, elapsedMs);
+                }
+                if (cause instanceof HttpTimeoutException) {
+                    return new ProbeResult(upstream.id(), ProbeStatus.FAIL, -1, "timeout", elapsedMs);
+                }
+                String msg = cause.getMessage();
+                String reason = (msg == null || msg.isBlank()) ? cause.getClass().getSimpleName() : msg;
+                return new ProbeResult(upstream.id(), ProbeStatus.FAIL, -1, reason, elapsedMs);
+            }
+
+            int status = res.statusCode();
+            if (status == 204) {
+                return new ProbeResult(upstream.id(), ProbeStatus.OK, 204, "204", elapsedMs);
+            }
+            if (status == 200) {
+                return new ProbeResult(upstream.id(), ProbeStatus.WARN, 200, "200", elapsedMs);
+            }
+            return new ProbeResult(upstream.id(), ProbeStatus.FAIL, status, "status " + status, elapsedMs);
+        });
+
+        mapped.whenComplete((ignored, ex) -> {
+            bodyTimeout.cancel(false);
+            if (mapped.isCancelled()) {
+                responseFuture.cancel(true);
+            }
+        });
+
+        return mapped;
     }
 
     @Override
@@ -140,8 +261,9 @@ public final class HasJoinedRelay implements AutoCloseable {
                 return new Outcome.Error("status " + status);
             }
             byte[] body = res.body();
-            return ProfileValidator.isValid(body)
-                ? new Outcome.Match(body)
+            ProfileValidator.ValidatedProfile profile = ProfileValidator.parse(body);
+            return profile != null
+                ? new Outcome.Match(profile, body)
                 : new Outcome.Error("invalid 200 profile body");
         });
 
@@ -283,6 +405,7 @@ public final class HasJoinedRelay implements AutoCloseable {
         final MineLinkConfig config;
         final CompletableFuture<Result> future = new CompletableFuture<>();
         final Map<String, CompletableFuture<Outcome>> inFlight = new LinkedHashMap<>();
+        final Map<String, Long> inFlightStartNanos = new LinkedHashMap<>();
         final List<ScheduledFuture<?>> timers = new ArrayList<>();
         final List<String> errors = new ArrayList<>();
         int launched = 0;
@@ -306,22 +429,31 @@ public final class HasJoinedRelay implements AutoCloseable {
             Result result;
             List<CompletableFuture<Outcome>> toCancel;
             List<ScheduledFuture<?>> timersToCancel;
+            Map<String, Long> timedOutLatencies = new LinkedHashMap<>();
+            long nowNanos = System.nanoTime();
             synchronized (this) {
                 if (done) {
                     return;
                 }
                 for (String id : inFlight.keySet()) {
                     errors.add(id + ": deadline");
+                    Long started = inFlightStartNanos.get(id);
+                    long elapsedMs = started != null ? TimeUnit.NANOSECONDS.toMillis(nowNanos - started) : config.deadlineMs();
+                    timedOutLatencies.put(id, elapsedMs);
                 }
                 for (int i = launched; i < upstreams.size(); i++) {
                     errors.add(upstreams.get(i).id() + ": not reached");
                 }
                 toCancel = new ArrayList<>(inFlight.values());
                 inFlight.clear();
+                inFlightStartNanos.clear();
                 timersToCancel = new ArrayList<>(timers);
                 timers.clear();
                 done = true;
                 result = new Result.Error(String.join(", ", errors));
+            }
+            for (Map.Entry<String, Long> entry : timedOutLatencies.entrySet()) {
+                metrics.recordError(entry.getKey(), "deadline", entry.getValue());
             }
             cancelAll(toCancel, timersToCancel);
             future.complete(result);
@@ -332,8 +464,10 @@ public final class HasJoinedRelay implements AutoCloseable {
                 return;
             }
             Upstream upstream = upstreams.get(launched++);
+            long startNanos = System.nanoTime();
             CompletableFuture<Outcome> call = query(upstream, rawQuery, config.upstreamTimeoutMs());
             inFlight.put(upstream.id(), call);
+            inFlightStartNanos.put(upstream.id(), startNanos);
 
             AtomicBoolean advanced = new AtomicBoolean(false);
             Runnable advance = () -> {
@@ -345,33 +479,45 @@ public final class HasJoinedRelay implements AutoCloseable {
             };
 
             call.whenCompleteAsync((outcome, ex) -> {
+                long elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos);
                 Result finished = null;
                 List<CompletableFuture<Outcome>> toCancel = List.of();
                 List<ScheduledFuture<?>> timersToCancel = List.of();
                 boolean shouldAdvance = false;
+                boolean recordMetric = false;
+                String errorReason = null;
 
                 synchronized (this) {
                     inFlight.remove(upstream.id());
+                    inFlightStartNanos.remove(upstream.id());
                     if (done) {
                         return;
                     }
+                    recordMetric = true;
                     completed++;
 
                     if (outcome instanceof Outcome.Match match) {
                         toCancel = new ArrayList<>(inFlight.values());
                         inFlight.clear();
+                        inFlightStartNanos.clear();
                         timersToCancel = new ArrayList<>(timers);
                         timers.clear();
                         done = true;
-                        finished = new Result.Match(upstream.id(), match.body());
+                        finished = new Result.Match(
+                            upstream.id(),
+                            match.profile().uuid(),
+                            match.profile().name(),
+                            match.body()
+                        );
                     } else {
                         if (outcome instanceof Outcome.Error err) {
-                            errors.add(upstream.id() + ": " + err.reason());
+                            errorReason = err.reason();
+                            errors.add(upstream.id() + ": " + errorReason);
                         } else if (ex != null) {
                             Throwable cause = unwrap(ex);
                             String msg = cause.getMessage();
-                            errors.add(upstream.id() + ": "
-                                + (msg == null || msg.isBlank() ? cause.getClass().getSimpleName() : msg));
+                            errorReason = (msg == null || msg.isBlank()) ? cause.getClass().getSimpleName() : msg;
+                            errors.add(upstream.id() + ": " + errorReason);
                         }
                         shouldAdvance = true;
                         if (completed == upstreams.size()) {
@@ -382,6 +528,16 @@ public final class HasJoinedRelay implements AutoCloseable {
                                 ? new Result.NoMatch()
                                 : new Result.Error(String.join(", ", errors));
                         }
+                    }
+                }
+
+                if (recordMetric) {
+                    if (outcome instanceof Outcome.Match) {
+                        metrics.recordMatch(upstream.id(), elapsedMs);
+                    } else if (errorReason != null) {
+                        metrics.recordError(upstream.id(), errorReason, elapsedMs);
+                    } else {
+                        metrics.recordMiss(upstream.id(), elapsedMs);
                     }
                 }
 

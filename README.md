@@ -50,6 +50,7 @@ order = ["minehut", "minekeep"]
 upstream-timeout-ms = 3500
 stagger-ms = 250
 deadline-ms = 4500
+debug = false
 
 [upstreams]
 minehut = "https://api.minehut.com/mitm/proxy/session/minecraft/hasJoined"
@@ -66,6 +67,7 @@ bind = "0.0.0.0:25566"
 | `upstream-timeout-ms` | `3500` | `100`–`20000` | Per-upstream HTTP timeout in milliseconds before that call fails. |
 | `stagger-ms` | `250` | `0`–`20000` | Wait before firing the next upstream while the current one is still in flight (`0` queries all upstreams at once). |
 | `deadline-ms` | `4500` | `100`–`20000` | Hard ceiling for the whole login check; keep it at or above `upstream-timeout-ms` so the deadline doesn't cut off a single request early. |
+| `debug` | `false` | Boolean | Logs each `hasJoined` lookup outcome and elapsed time at INFO (can also be toggled live with `/minelink debug`). |
 | `direct-bridge.enabled` | `false` | Boolean | Starts the direct PROXY v2 bridge (see below). |
 | `direct-bridge.bind` | `"0.0.0.0:25566"` | `host:port`, port `1`–`65535` | Address direct players connect to. |
 | `direct-bridge.target` | Velocity's bound port on loopback | `host:port` | Where the bridge forwards connections; set it if Velocity's bound address can't be detected. |
@@ -107,14 +109,43 @@ Edit `config.toml` and run `/minelink reload` (or `/velocity reload`) to apply c
 
 ## Commands and debugging
 
-Both subcommands require `minelink.admin` (or the proxy console) and support tab completion:
+All subcommands require `minelink.admin` (or the proxy console) and support tab completion:
 
-- `/minelink` or `/minelink status`: prints the version, whether the hook is active, the loopback port, upstream order, current timeouts, and the direct bridge state (`bind → target` with its active connection count, `Disabled`, or the startup error). It also flags when `online-mode` is off or an external `-Dmojang.sessionserver` property blocked startup.
-- `/minelink reload`: rereads `plugins/minelink/config.toml` on the fly, applies `[direct-bridge]` changes, and prints any config warnings or bridge startup errors.
+- `/minelink` or `/minelink status`: prints the version, hook status, loopback port, upstream order, live online player counts per upstream, current timeouts, debug state, direct bridge state (`bind → target` with its active connection count, `Disabled`, or the startup error), and per-upstream attempt metrics (matches, misses, errors, rolling avg/p95 latency, and last error). It also flags when `online-mode` is off or an external `-Dmojang.sessionserver` property blocked startup.
+- `/minelink who <player>`: shows which upstream authenticated an online player along with when they were verified (tab-completes online player names).
+- `/minelink test`: runs an asynchronous live diagnostic probe against every configured upstream in `order` (without polluting login metrics) alongside local health checks (hook status, `online-mode`, direct bridge).
+- `/minelink debug [on|off]`: toggles verbose per-login `hasJoined` logging at INFO without editing `config.toml` (reloading `config.toml` resets it to the configured `debug` value).
+- `/minelink reload`: rereads `plugins/minelink/config.toml` on the fly, applies `[direct-bridge]` and `debug` changes, and prints any config warnings or bridge startup errors.
 
 When a join fails with an upstream error, the log prints `Session verification failed (<summary>)` naming each upstream and its reason (`timeout`, `status <code>`, `invalid 200 profile body`, `deadline`, or `not reached`). Seeing `not reached` means `deadline-ms` expired before MineLink got to that network—raise `deadline-ms` or lower `stagger-ms` if an earlier upstream is consistently slow. If every player sees "online mode only," every configured upstream returned `204`.
 
 If the bridge can't start, the log prints `Failed to start direct PROXY v2 bridge on <bind>: <reason>` (usually the port is already in use), or `Failed to resolve direct bridge target` when Velocity's bound address is unavailable. In that case, set `direct-bridge.target` explicitly.
+
+## Public Java API
+
+Other Velocity plugins can query player upstream attribution and live upstream metrics through `dev.minelink.velocity.api` (declare an optional dependency on `minelink` in your `@Plugin`):
+
+```java
+import dev.minelink.velocity.api.MineLinkApi;
+import dev.minelink.velocity.api.MineLinkProvider;
+import dev.minelink.velocity.api.PlayerUpstreamAuthenticatedEvent;
+import dev.minelink.velocity.api.UpstreamSnapshot;
+
+// Query which upstream verified an online (or currently logging-in) player
+MineLinkProvider.api().flatMap(api -> api.upstreamOf(player))
+    .ifPresent(upstream -> logger.info("{} joined via {}", player.getUsername(), upstream));
+
+// Snapshot live online counts and per-upstream metrics
+MineLinkApi api = MineLinkProvider.get();
+Map<String, Integer> onlineByUpstream = api.onlineCountsByUpstream();
+Map<String, UpstreamSnapshot> stats = api.upstreamStats();
+
+// Or react asynchronously as players finish authenticating
+@Subscribe
+public void onAuthenticated(PlayerUpstreamAuthenticatedEvent event) {
+    logger.info("{} ({}) authenticated via {}", event.username(), event.playerId(), event.upstream());
+}
+```
 
 ## Building from source
 

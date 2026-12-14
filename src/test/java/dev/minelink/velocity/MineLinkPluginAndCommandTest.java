@@ -2,33 +2,60 @@ package dev.minelink.velocity;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import com.sun.net.httpserver.HttpServer;
 import com.velocitypowered.api.command.Command;
 import com.velocitypowered.api.command.CommandManager;
 import com.velocitypowered.api.command.CommandMeta;
 import com.velocitypowered.api.command.CommandSource;
 import com.velocitypowered.api.command.SimpleCommand;
+import com.velocitypowered.api.event.EventManager;
+import com.velocitypowered.api.event.connection.DisconnectEvent;
+import com.velocitypowered.api.event.connection.PostLoginEvent;
 import com.velocitypowered.api.event.proxy.ListenerBoundEvent;
 import com.velocitypowered.api.event.proxy.ProxyInitializeEvent;
 import com.velocitypowered.api.event.proxy.ProxyReloadEvent;
 import com.velocitypowered.api.event.proxy.ProxyShutdownEvent;
 import com.velocitypowered.api.network.ListenerType;
+import com.velocitypowered.api.proxy.Player;
 import com.velocitypowered.api.proxy.ProxyServer;
 import com.velocitypowered.api.proxy.config.ProxyConfig;
+import dev.minelink.velocity.api.MineLinkApi;
+import dev.minelink.velocity.api.MineLinkProvider;
+import dev.minelink.velocity.api.PlayerUpstreamAuthenticatedEvent;
+import dev.minelink.velocity.api.UpstreamSnapshot;
 import dev.minelink.velocity.command.MineLinkCommand;
 import java.io.DataInputStream;
+import java.io.InputStream;
+import java.io.OutputStream;
 import java.lang.reflect.Proxy;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+import java.util.UUID;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 import net.kyori.adventure.text.Component;
 import net.kyori.adventure.text.serializer.plain.PlainTextComponentSerializer;
@@ -78,7 +105,7 @@ class MineLinkPluginAndCommandTest {
             assertTrue(prop.startsWith("http://127.0.0.1:" + plugin.loopbackPort() + "/"));
 
             SimpleCommand cmd = (SimpleCommand) registered.get();
-            assertEquals(List.of("status", "reload"), cmd.suggest(invocation(stubSource(true, new ArrayList<>()))));
+            assertEquals(List.of("status", "reload", "test", "who", "debug"), cmd.suggest(invocation(stubSource(true, new ArrayList<>()))));
             assertEquals(List.of("reload"), cmd.suggest(invocation(stubSource(true, new ArrayList<>()), "re")));
             assertEquals(List.of(), cmd.suggest(invocation(stubSource(true, new ArrayList<>()), "status", "extra")));
             assertTrue(cmd.hasPermission(invocation(stubSource(true, new ArrayList<>()))));
@@ -88,6 +115,8 @@ class MineLinkPluginAndCommandTest {
             cmd.execute(invocation(stubSource(true, statusOut)));
             assertTrue(statusOut.stream().anyMatch(s -> s.contains("Active")));
             assertTrue(statusOut.stream().anyMatch(s -> s.contains("127.0.0.1:" + plugin.loopbackPort())));
+            assertTrue(statusOut.stream().anyMatch(s -> s.contains("Online: 0")));
+            assertTrue(statusOut.stream().anyMatch(s -> s.contains("minehut:")));
 
             Files.writeString(dataDir.resolve("config.toml"), "order = [");
             List<String> badReloadOut = new ArrayList<>();
@@ -104,13 +133,20 @@ class MineLinkPluginAndCommandTest {
 
             plugin.onProxyReload(new ProxyReloadEvent());
 
+            // Ensure PostLoginEvent / DisconnectEvent handle null EventManager gracefully.
+            Player stub = stubPlayer(UUID.randomUUID(), "NullEventMgr");
+            plugin.onPostLogin(new PostLoginEvent(stub));
+            plugin.onDisconnect(new DisconnectEvent(stub, DisconnectEvent.LoginStatus.SUCCESSFUL_LOGIN));
+
             List<String> usageOut = new ArrayList<>();
             cmd.execute(invocation(stubSource(true, usageOut), "unknown"));
-            assertTrue(usageOut.stream().anyMatch(s -> s.contains("Usage: /minelink <status|reload>")));
+            assertTrue(usageOut.stream().anyMatch(s -> s.contains("Usage: /minelink <status|reload|test|who|debug>")));
         } finally {
             plugin.onProxyShutdown(new ProxyShutdownEvent());
         }
         assertEquals(MineLinkPlugin.Status.NOT_STARTED, plugin.status());
+        assertTrue(MineLinkProvider.api().isEmpty());
+        assertThrows(IllegalStateException.class, MineLinkProvider::get);
     }
 
     @Test
@@ -126,6 +162,7 @@ class MineLinkPluginAndCommandTest {
         try {
             plugin.onProxyInitialize(new ProxyInitializeEvent());
             assertEquals(MineLinkPlugin.Status.EXTERNAL_PROPERTY, plugin.status());
+            assertTrue(MineLinkProvider.api().isEmpty());
             assertEquals("https://custom.example/hasJoined", System.getProperty(MineLinkPlugin.SESSION_SERVER_PROPERTY));
             assertNotNull(registered.get());
 
@@ -379,6 +416,406 @@ class MineLinkPluginAndCommandTest {
         }
     }
 
+    @Test
+    void tracksAttributionFiresApiEventUpdatesStatusWhoAndDebugReload(@TempDir Path dataDir) throws Exception {
+        byte[] notchBytes;
+        try (InputStream in = getClass().getResourceAsStream("/notch-profile-signed.json")) {
+            notchBytes = in.readAllBytes();
+        }
+        UUID notchId = UUID.fromString("069a79f4-44e9-4726-a5be-fca90e38aaf5");
+        UUID alexId = UUID.fromString("11111111-2222-3333-4444-555555555555");
+        UUID offlineId = UUID.fromString("99999999-8888-7777-6666-555555555555");
+        byte[] alexBytes = """
+            {"id":"11111111222233334444555555555555","name":"Alex","properties":[]}
+            """.getBytes(StandardCharsets.UTF_8);
+
+        ExecutorService mockExec = Executors.newCachedThreadPool();
+        HttpServer mockUpstreams = HttpServer.create(
+            new InetSocketAddress(InetAddress.getByAddress(new byte[] {127, 0, 0, 1}), 0),
+            0
+        );
+        mockUpstreams.setExecutor(mockExec);
+        mockUpstreams.createContext("/", ex -> {
+            String path = ex.getRequestURI().getRawPath();
+            String query = ex.getRequestURI().getRawQuery();
+            if (path.startsWith("/minehut") && query != null && query.contains("username=Notch")) {
+                ex.getResponseHeaders().set("Content-Type", "application/json");
+                ex.sendResponseHeaders(200, notchBytes.length);
+                try (OutputStream out = ex.getResponseBody()) {
+                    out.write(notchBytes);
+                }
+            } else if (path.startsWith("/minekeep") && query != null && query.contains("username=Alex")) {
+                ex.getResponseHeaders().set("Content-Type", "application/json");
+                ex.sendResponseHeaders(200, alexBytes.length);
+                try (OutputStream out = ex.getResponseBody()) {
+                    out.write(alexBytes);
+                }
+            } else if (path.startsWith("/minekeep") && query != null && query.contains("username=Broken")) {
+                ex.sendResponseHeaders(502, -1);
+                ex.close();
+            } else {
+                ex.sendResponseHeaders(204, -1);
+                ex.close();
+            }
+        });
+        mockUpstreams.start();
+        String mockBase = "http://127.0.0.1:" + mockUpstreams.getAddress().getPort();
+
+        Files.writeString(dataDir.resolve("config.toml"), """
+            order = ["minehut", "minekeep"]
+            debug = false
+
+            [upstreams]
+            minehut = "%s/minehut/hasJoined"
+            minekeep = "%s/minekeep/hasJoined"
+            """.formatted(mockBase, mockBase));
+
+        List<Player> onlinePlayers = new CopyOnWriteArrayList<>();
+        List<Object> firedEvents = new CopyOnWriteArrayList<>();
+        AtomicReference<Command> registered = new AtomicReference<>();
+        ProxyServer proxy = stubProxy(
+            true,
+            new InetSocketAddress("0.0.0.0", 25577),
+            registered,
+            onlinePlayers,
+            firedEvents
+        );
+
+        MineLinkPlugin plugin = new MineLinkPlugin(
+            proxy,
+            LoggerFactory.getLogger(MineLinkPluginAndCommandTest.class),
+            dataDir
+        );
+
+        try {
+            plugin.onProxyInitialize(new ProxyInitializeEvent());
+            MineLinkApi api = MineLinkProvider.get();
+            assertEquals(Optional.of(api), MineLinkProvider.api());
+
+            String sessionUrl = System.getProperty(MineLinkPlugin.SESSION_SERVER_PROPERTY);
+            HttpClient http = HttpClient.newHttpClient();
+
+            // 1. Notch matches on minehut
+            HttpResponse<byte[]> notchRes = http.send(
+                HttpRequest.newBuilder(URI.create(sessionUrl + "?username=Notch&serverId=s1")).GET().build(),
+                HttpResponse.BodyHandlers.ofByteArray()
+            );
+            assertEquals(200, notchRes.statusCode());
+            // Visible as pending before PostLoginEvent (e.g. during LoginEvent)
+            assertEquals(Optional.of("minehut"), api.upstreamOf(notchId));
+
+            Player notch = stubPlayer(notchId, "Notch");
+            onlinePlayers.add(notch);
+            plugin.onPostLogin(new PostLoginEvent(notch));
+
+            assertEquals(Optional.of("minehut"), api.upstreamOf(notch));
+            assertEquals(1, firedEvents.size());
+            PlayerUpstreamAuthenticatedEvent authEvent =
+                assertInstanceOf(PlayerUpstreamAuthenticatedEvent.class, firedEvents.get(0));
+            assertEquals(notch, authEvent.player());
+            assertEquals(notchId, authEvent.playerId());
+            assertEquals("Notch", authEvent.username());
+            assertEquals("minehut", authEvent.upstream());
+            assertNotNull(authEvent.authenticatedAt());
+
+            // 2. Alex matches on minekeep (miss on minehut, match on minekeep)
+            HttpResponse<byte[]> alexRes = http.send(
+                HttpRequest.newBuilder(URI.create(sessionUrl + "?username=Alex&serverId=s2")).GET().build(),
+                HttpResponse.BodyHandlers.ofByteArray()
+            );
+            assertEquals(200, alexRes.statusCode());
+            Player alex = stubPlayer(alexId, "Alex");
+            onlinePlayers.add(alex);
+            plugin.onPostLogin(new PostLoginEvent(alex));
+
+            // 3. Broken fails on minekeep (502) so status displays error metrics + last err
+            HttpResponse<byte[]> brokenRes = http.send(
+                HttpRequest.newBuilder(URI.create(sessionUrl + "?username=Broken&serverId=s3")).GET().build(),
+                HttpResponse.BodyHandlers.ofByteArray()
+            );
+            assertEquals(503, brokenRes.statusCode());
+
+            // 4. Offline-mode / untracked player
+            Player untracked = stubPlayer(offlineId, "Steve");
+            onlinePlayers.add(untracked);
+            plugin.onPostLogin(new PostLoginEvent(untracked));
+            assertTrue(api.upstreamOf(untracked).isEmpty());
+
+            // Verify API snapshots
+            assertEquals(Map.of("minehut", 1, "minekeep", 1), api.onlineCountsByUpstream());
+            Map<String, UpstreamSnapshot> stats = api.upstreamStats();
+            assertEquals(1L, stats.get("minehut").matches());
+            assertEquals(2L, stats.get("minehut").misses());
+            assertEquals(0L, stats.get("minehut").errors());
+            assertEquals(1L, stats.get("minekeep").matches());
+            assertEquals(1L, stats.get("minekeep").errors());
+            assertEquals("status 502", stats.get("minekeep").lastError());
+
+            SimpleCommand cmd = (SimpleCommand) registered.get();
+
+            // Verify /minelink status shows Online counts and per-upstream metrics
+            List<String> statusOut = new ArrayList<>();
+            cmd.execute(invocation(stubSource(true, statusOut), "status"));
+            assertTrue(statusOut.stream().anyMatch(s -> s.contains("Online: 1 minehut · 1 minekeep")));
+            assertTrue(statusOut.stream().anyMatch(s -> s.contains("minehut:") && s.contains("1 match") && s.contains("avg ")));
+            assertTrue(statusOut.stream().anyMatch(s -> s.contains("minekeep:") && s.contains("1 err") && s.contains("last err: status 502")));
+
+            // Verify /minelink who and tab completion
+            assertEquals(List.of("Alex", "Notch", "Steve"), cmd.suggest(invocation(stubSource(true, new ArrayList<>()), "who", "")));
+            assertEquals(List.of("Notch"), cmd.suggest(invocation(stubSource(true, new ArrayList<>()), "who", "no")));
+
+            List<String> whoNotch = new ArrayList<>();
+            cmd.execute(invocation(stubSource(true, whoNotch), "who", "notch"));
+            assertTrue(whoNotch.stream().anyMatch(s -> s.contains("Notch") && s.contains("minehut") && s.contains("ago")));
+
+            List<String> whoUntracked = new ArrayList<>();
+            cmd.execute(invocation(stubSource(true, whoUntracked), "who", "Steve"));
+            assertTrue(whoUntracked.stream().anyMatch(s -> s.contains("Steve") && s.contains("no tracked upstream")));
+
+            List<String> whoMissing = new ArrayList<>();
+            cmd.execute(invocation(stubSource(true, whoMissing), "who", "Ghost"));
+            assertTrue(whoMissing.stream().anyMatch(s -> s.contains("Ghost") && s.contains("not online")));
+
+            List<String> whoUsage = new ArrayList<>();
+            cmd.execute(invocation(stubSource(true, whoUsage), "who"));
+            assertTrue(whoUsage.stream().anyMatch(s -> s.contains("Usage: /minelink who <player>")));
+
+            // Conflicting login disconnect must not wipe existing active player attribution
+            plugin.onDisconnect(new DisconnectEvent(notch, DisconnectEvent.LoginStatus.CONFLICTING_LOGIN));
+            assertEquals(Optional.of("minehut"), api.upstreamOf(notchId));
+
+            // Real disconnect clears attribution and updates online counts
+            onlinePlayers.remove(notch);
+            plugin.onDisconnect(new DisconnectEvent(notch, DisconnectEvent.LoginStatus.SUCCESSFUL_LOGIN));
+            assertTrue(api.upstreamOf(notchId).isEmpty());
+            assertEquals(Map.of("minekeep", 1), api.onlineCountsByUpstream());
+
+            // Verify /minelink debug [on|off], suggestions, and reload reset
+            assertEquals(List.of("on", "off"), cmd.suggest(invocation(stubSource(true, new ArrayList<>()), "debug", "")));
+            assertEquals(List.of("off"), cmd.suggest(invocation(stubSource(true, new ArrayList<>()), "debug", "of")));
+            assertFalse(plugin.isDebugEnabled());
+
+            List<String> debugToggle = new ArrayList<>();
+            cmd.execute(invocation(stubSource(true, debugToggle), "debug"));
+            assertTrue(plugin.isDebugEnabled());
+            assertTrue(debugToggle.stream().anyMatch(s -> s.contains("Debug logging enabled")));
+
+            List<String> statusWithDebug = new ArrayList<>();
+            cmd.execute(invocation(stubSource(true, statusWithDebug), "status"));
+            assertTrue(statusWithDebug.stream().anyMatch(s -> s.contains("Debug: On")));
+
+            // Reload resets runtime debug back to config.toml value (false)
+            cmd.execute(invocation(stubSource(true, new ArrayList<>()), "reload"));
+            assertFalse(plugin.isDebugEnabled());
+
+            cmd.execute(invocation(stubSource(true, new ArrayList<>()), "debug", "on"));
+            assertTrue(plugin.isDebugEnabled());
+            cmd.execute(invocation(stubSource(true, new ArrayList<>()), "debug", "off"));
+            assertFalse(plugin.isDebugEnabled());
+
+            List<String> debugBadArg = new ArrayList<>();
+            cmd.execute(invocation(stubSource(true, debugBadArg), "debug", "verbose"));
+            assertTrue(debugBadArg.stream().anyMatch(s -> s.contains("Usage: /minelink debug [on|off]")));
+        } finally {
+            plugin.onProxyShutdown(new ProxyShutdownEvent());
+            mockUpstreams.stop(0);
+            mockExec.shutdownNow();
+        }
+        assertTrue(MineLinkProvider.api().isEmpty());
+    }
+
+    @Test
+    void testCommandProbesAsynchronouslyGuardsOverlapIsolatesMetricsAndNeverLeaksToken(@TempDir Path dataDir) throws Exception {
+        CountDownLatch releaseSlow = new CountDownLatch(1);
+        CountDownLatch slowEntered = new CountDownLatch(1);
+        byte[] okJson = "{\"id\":\"069a79f444e94726a5befca90e38aaf5\",\"name\":\"Notch\",\"properties\":[]}"
+            .getBytes(StandardCharsets.UTF_8);
+
+        ExecutorService mockExec = Executors.newCachedThreadPool();
+        HttpServer mockUpstreams = HttpServer.create(
+            new InetSocketAddress(InetAddress.getByAddress(new byte[] {127, 0, 0, 1}), 0),
+            0
+        );
+        mockUpstreams.setExecutor(mockExec);
+        mockUpstreams.createContext("/", ex -> {
+            String path = ex.getRequestURI().getRawPath();
+            if (path.startsWith("/ok")) {
+                ex.sendResponseHeaders(204, -1);
+                ex.close();
+            } else if (path.startsWith("/warn")) {
+                ex.sendResponseHeaders(200, okJson.length);
+                try (OutputStream out = ex.getResponseBody()) {
+                    out.write(okJson);
+                }
+            } else if (path.startsWith("/fail")) {
+                ex.sendResponseHeaders(502, -1);
+                ex.close();
+            } else if (path.startsWith("/slow")) {
+                slowEntered.countDown();
+                try {
+                    releaseSlow.await(2, TimeUnit.SECONDS);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+                ex.sendResponseHeaders(204, -1);
+                ex.close();
+            } else {
+                ex.sendResponseHeaders(404, -1);
+                ex.close();
+            }
+        });
+        mockUpstreams.start();
+        String mockBase = "http://127.0.0.1:" + mockUpstreams.getAddress().getPort();
+
+        Files.writeString(dataDir.resolve("config.toml"), """
+            order = ["ok", "warn", "fail", "slow"]
+            upstream-timeout-ms = 250
+            deadline-ms = 500
+
+            [upstreams]
+            ok = "%s/ok/hasJoined"
+            warn = "%s/warn/hasJoined"
+            fail = "%s/fail/hasJoined"
+            slow = "%s/slow/hasJoined"
+            """.formatted(mockBase, mockBase, mockBase, mockBase));
+
+        AtomicReference<Command> registered = new AtomicReference<>();
+        MineLinkPlugin plugin = new MineLinkPlugin(
+            stubProxy(true, registered),
+            LoggerFactory.getLogger(MineLinkPluginAndCommandTest.class),
+            dataDir
+        );
+
+        try {
+            plugin.onProxyInitialize(new ProxyInitializeEvent());
+            String secretSegment = URI.create(System.getProperty(MineLinkPlugin.SESSION_SERVER_PROPERTY))
+                .getRawPath()
+                .split("/")[1];
+
+            SimpleCommand cmd = (SimpleCommand) registered.get();
+            List<String> probeOut = new CopyOnWriteArrayList<>();
+            CountDownLatch reportFinished = new CountDownLatch(1);
+            CommandSource asyncSource = (CommandSource) Proxy.newProxyInstance(
+                CommandSource.class.getClassLoader(),
+                new Class<?>[] {CommandSource.class},
+                (proxyObj, method, args) -> {
+                    if ("hasPermission".equals(method.getName())) {
+                        return MineLinkCommand.PERMISSION.equals(args[0]);
+                    }
+                    if ("sendMessage".equals(method.getName()) && args != null && args.length >= 1 && args[0] instanceof Component c) {
+                        String text = PlainTextComponentSerializer.plainText().serialize(c);
+                        probeOut.add(text);
+                        if (text.contains("slow:")) {
+                            reportFinished.countDown();
+                        }
+                        return null;
+                    }
+                    return defaultValue(method.getReturnType());
+                }
+            );
+
+            // Command returns immediately without blocking on slow upstream
+            long t0 = System.currentTimeMillis();
+            cmd.execute(invocation(asyncSource, "test"));
+            long cmdElapsed = System.currentTimeMillis() - t0;
+            assertTrue(cmdElapsed < 150, "Expected non-blocking /minelink test, took " + cmdElapsed + "ms");
+            assertTrue(probeOut.stream().anyMatch(s -> s.contains("Probing 4 upstreams...")));
+
+            // Overlapping invocation is cleanly rejected while probe is in flight
+            assertTrue(slowEntered.await(2, TimeUnit.SECONDS));
+            List<String> overlapOut = new ArrayList<>();
+            cmd.execute(invocation(stubSource(true, overlapOut), "test"));
+            assertTrue(overlapOut.stream().anyMatch(s -> s.contains("already in progress")));
+
+            assertTrue(reportFinished.await(5, TimeUnit.SECONDS), "Timed out waiting for async probe report: " + probeOut);
+            assertTrue(probeOut.stream().anyMatch(s -> s.contains("Hook: Active (127.0.0.1:" + plugin.loopbackPort() + ")")));
+            assertTrue(probeOut.stream().anyMatch(s -> s.contains("online-mode: true")));
+            assertTrue(probeOut.stream().anyMatch(s -> s.contains("Direct bridge: Disabled")));
+            assertTrue(probeOut.stream().anyMatch(s -> s.contains("ok: OK (204,")));
+            assertTrue(probeOut.stream().anyMatch(s -> s.contains("warn: WARN (200,")));
+            assertTrue(probeOut.stream().anyMatch(s -> s.contains("fail: FAIL (status 502,")));
+            assertTrue(probeOut.stream().anyMatch(s -> s.contains("slow: FAIL (timeout,")));
+
+            for (String line : probeOut) {
+                assertFalse(line.contains(secretSegment), "Secret token leaked in /minelink test output: " + line);
+            }
+
+            // Metrics remain completely untouched by /minelink test
+            for (UpstreamSnapshot snap : plugin.upstreamStats().values()) {
+                assertEquals(0L, snap.totalAttempts());
+                assertEquals(0L, snap.sampleCount());
+            }
+        } finally {
+            releaseSlow.countDown();
+            plugin.onProxyShutdown(new ProxyShutdownEvent());
+            mockUpstreams.stop(0);
+            mockExec.shutdownNow();
+        }
+    }
+
+    @Test
+    void testCommandStillWorksUnderExternalPropertyAndReportsInactiveHook(@TempDir Path dataDir) throws Exception {
+        System.setProperty(MineLinkPlugin.SESSION_SERVER_PROPERTY, "https://external.example/hasJoined");
+        ExecutorService mockExec = Executors.newCachedThreadPool();
+        HttpServer mockUpstreams = HttpServer.create(
+            new InetSocketAddress(InetAddress.getByAddress(new byte[] {127, 0, 0, 1}), 0),
+            0
+        );
+        mockUpstreams.setExecutor(mockExec);
+        mockUpstreams.createContext("/", ex -> {
+            ex.sendResponseHeaders(204, -1);
+            ex.close();
+        });
+        mockUpstreams.start();
+        String mockBase = "http://127.0.0.1:" + mockUpstreams.getAddress().getPort();
+
+        Files.writeString(dataDir.resolve("config.toml"), """
+            order = ["minehut"]
+
+            [upstreams]
+            minehut = "%s/minehut/hasJoined"
+            """.formatted(mockBase));
+
+        AtomicReference<Command> registered = new AtomicReference<>();
+        MineLinkPlugin plugin = new MineLinkPlugin(
+            stubProxy(false, registered),
+            LoggerFactory.getLogger(MineLinkPluginAndCommandTest.class),
+            dataDir
+        );
+
+        try {
+            plugin.onProxyInitialize(new ProxyInitializeEvent());
+            SimpleCommand cmd = (SimpleCommand) registered.get();
+            List<String> out = new CopyOnWriteArrayList<>();
+            CountDownLatch done = new CountDownLatch(1);
+            CommandSource source = (CommandSource) Proxy.newProxyInstance(
+                CommandSource.class.getClassLoader(),
+                new Class<?>[] {CommandSource.class},
+                (proxyObj, method, args) -> {
+                    if ("sendMessage".equals(method.getName()) && args != null && args.length >= 1 && args[0] instanceof Component c) {
+                        String text = PlainTextComponentSerializer.plainText().serialize(c);
+                        out.add(text);
+                        if (text.contains("minehut:")) {
+                            done.countDown();
+                        }
+                        return null;
+                    }
+                    return defaultValue(method.getReturnType());
+                }
+            );
+
+            cmd.execute(invocation(source, "test"));
+            assertTrue(done.await(5, TimeUnit.SECONDS));
+            assertTrue(out.stream().anyMatch(s -> s.contains("Hook: Inactive (external -Dmojang.sessionserver)")));
+            assertTrue(out.stream().anyMatch(s -> s.contains("online-mode: false")));
+            assertTrue(out.stream().anyMatch(s -> s.contains("minehut: OK (204,")));
+        } finally {
+            plugin.onProxyShutdown(new ProxyShutdownEvent());
+            mockUpstreams.stop(0);
+            mockExec.shutdownNow();
+        }
+    }
+
     private static SimpleCommand.Invocation invocation(CommandSource source, String... args) {
         return new SimpleCommand.Invocation() {
             @Override
@@ -415,14 +852,49 @@ class MineLinkPluginAndCommandTest {
         );
     }
 
+    private static Player stubPlayer(UUID uuid, String username) {
+        return (Player) Proxy.newProxyInstance(
+            Player.class.getClassLoader(),
+            new Class<?>[] {Player.class},
+            (proxy, method, args) -> {
+                if ("getUniqueId".equals(method.getName())) {
+                    return uuid;
+                }
+                if ("getUsername".equals(method.getName())) {
+                    return username;
+                }
+                if ("equals".equals(method.getName())) {
+                    return proxy == args[0];
+                }
+                if ("hashCode".equals(method.getName())) {
+                    return System.identityHashCode(proxy);
+                }
+                if ("toString".equals(method.getName())) {
+                    return "StubPlayer(" + username + ")";
+                }
+                return defaultValue(method.getReturnType());
+            }
+        );
+    }
+
     private static ProxyServer stubProxy(boolean onlineMode, AtomicReference<Command> registeredCommand) {
-        return stubProxy(onlineMode, new InetSocketAddress("0.0.0.0", 25577), registeredCommand);
+        return stubProxy(onlineMode, new InetSocketAddress("0.0.0.0", 25577), registeredCommand, List.of(), null);
     }
 
     private static ProxyServer stubProxy(
         boolean onlineMode,
         InetSocketAddress boundAddress,
         AtomicReference<Command> registeredCommand
+    ) {
+        return stubProxy(onlineMode, boundAddress, registeredCommand, List.of(), null);
+    }
+
+    private static ProxyServer stubProxy(
+        boolean onlineMode,
+        InetSocketAddress boundAddress,
+        AtomicReference<Command> registeredCommand,
+        Collection<Player> onlinePlayers,
+        List<Object> firedEvents
     ) {
         ProxyConfig config = (ProxyConfig) Proxy.newProxyInstance(
             ProxyConfig.class.getClassLoader(),
@@ -457,6 +929,18 @@ class MineLinkPluginAndCommandTest {
             }
         );
 
+        EventManager eventManager = firedEvents == null ? null : (EventManager) Proxy.newProxyInstance(
+            EventManager.class.getClassLoader(),
+            new Class<?>[] {EventManager.class},
+            (proxy, method, args) -> {
+                if ("fireAndForget".equals(method.getName()) && args != null && args.length == 1) {
+                    firedEvents.add(args[0]);
+                    return null;
+                }
+                return defaultValue(method.getReturnType());
+            }
+        );
+
         return (ProxyServer) Proxy.newProxyInstance(
             ProxyServer.class.getClassLoader(),
             new Class<?>[] {ProxyServer.class},
@@ -467,8 +951,26 @@ class MineLinkPluginAndCommandTest {
                 if ("getCommandManager".equals(method.getName())) {
                     return commandManager;
                 }
+                if ("getEventManager".equals(method.getName())) {
+                    return eventManager;
+                }
                 if ("getBoundAddress".equals(method.getName())) {
                     return boundAddress;
+                }
+                if ("getAllPlayers".equals(method.getName())) {
+                    return List.copyOf(onlinePlayers);
+                }
+                if ("getPlayer".equals(method.getName()) && args != null && args.length == 1) {
+                    if (args[0] instanceof String name) {
+                        return onlinePlayers.stream()
+                            .filter(p -> p.getUsername().equalsIgnoreCase(name))
+                            .findFirst();
+                    }
+                    if (args[0] instanceof UUID uuid) {
+                        return onlinePlayers.stream()
+                            .filter(p -> p.getUniqueId().equals(uuid))
+                            .findFirst();
+                    }
                 }
                 return defaultValue(method.getReturnType());
             }

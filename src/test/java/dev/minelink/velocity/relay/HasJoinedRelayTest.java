@@ -8,6 +8,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
 import dev.minelink.velocity.BuildConstants;
+import dev.minelink.velocity.api.UpstreamSnapshot;
 import dev.minelink.velocity.config.MineLinkConfig;
 import java.io.IOException;
 import java.io.InputStream;
@@ -19,6 +20,7 @@ import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
+import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
@@ -145,10 +147,14 @@ class HasJoinedRelayTest {
 
         HasJoinedRelay.Result.Match match = assertInstanceOf(HasJoinedRelay.Result.Match.class, result);
         assertEquals("minehut", match.upstream());
+        assertEquals(UUID.fromString("069a79f4-44e9-4726-a5be-fca90e38aaf5"), match.playerId());
+        assertEquals("Notch", match.username());
         assertEquals("minelink/" + BuildConstants.VERSION, seenUa.get());
         assertArrayEquals(bomBytes, match.body());
         assertEquals(1, hits.get("minehut").size());
         assertEquals(null, hits.get("minekeep"));
+        assertEquals(1L, relay.metrics().snapshot("minehut").matches());
+        assertEquals(0L, relay.metrics().snapshot("minekeep").totalAttempts());
     }
 
     @Test
@@ -416,5 +422,105 @@ class HasJoinedRelayTest {
         assertEquals(null, hits.get("minekeep"));
         assertTrue(err.summary().contains("deadline"));
         assertTrue(err.summary().contains("not reached"));
+        assertEquals(1L, relay.metrics().snapshot("minehut").errors());
+        assertEquals("deadline", relay.metrics().snapshot("minehut").lastError());
+        assertEquals(0L, relay.metrics().snapshot("minekeep").totalAttempts());
+    }
+
+    @Test
+    void recordsMetricsAcrossMatchesMissesErrorsWithoutPenalizingCancelledStaggeredLoser() throws Exception {
+        // Staggered win: minehut is slow, minekeep matches first -> minehut cancelled must NOT count as an error.
+        handlers.put("minehut", ex -> {
+            sleepQuietly(1500);
+            ex.sendResponseHeaders(204, -1);
+            ex.close();
+        });
+        handlers.put("minekeep", ex -> sendBytes(ex, 200, profileBytes));
+
+        HasJoinedRelay.Result staggeredWin = relay.fanOut(
+            List.of(upstream("minehut"), upstream("minekeep")),
+            "username=Notch&serverId=s1",
+            config(2000, 60, 3000)
+        ).get(5, TimeUnit.SECONDS);
+        assertInstanceOf(HasJoinedRelay.Result.Match.class, staggeredWin);
+
+        // Next: minehut returns 204 miss, minekeep returns 502 error.
+        handlers.put("minehut", ex -> {
+            ex.sendResponseHeaders(204, -1);
+            ex.close();
+        });
+        handlers.put("minekeep", ex -> {
+            ex.sendResponseHeaders(502, -1);
+            ex.close();
+        });
+        HasJoinedRelay.Result missThenErr = relay.fanOut(
+            List.of(upstream("minehut"), upstream("minekeep")),
+            "username=Notch&serverId=s2",
+            config(1000, 250, 2000)
+        ).get(5, TimeUnit.SECONDS);
+        assertInstanceOf(HasJoinedRelay.Result.Error.class, missThenErr);
+
+        UpstreamSnapshot mh = relay.metrics().snapshot("minehut");
+        UpstreamSnapshot mk = relay.metrics().snapshot("minekeep");
+        assertEquals(0L, mh.matches());
+        assertEquals(1L, mh.misses());
+        assertEquals(0L, mh.errors());
+
+        assertEquals(1L, mk.matches());
+        assertEquals(0L, mk.misses());
+        assertEquals(1L, mk.errors());
+        assertEquals("status 502", mk.lastError());
+        assertTrue(mk.sampleCount() == 2L);
+    }
+
+    @Test
+    void probeAllReportsStatusesInOrderAndDoesNotPolluteMetrics() throws Exception {
+        handlers.put("ok204", ex -> {
+            ex.sendResponseHeaders(204, -1);
+            ex.close();
+        });
+        handlers.put("warn200", ex -> sendBytes(ex, 200, profileBytes));
+        handlers.put("err502", ex -> {
+            ex.sendResponseHeaders(502, -1);
+            ex.close();
+        });
+        handlers.put("slow", ex -> {
+            sleepQuietly(1500);
+            ex.sendResponseHeaders(204, -1);
+            ex.close();
+        });
+
+        List<Upstream> list = List.of(upstream("ok204"), upstream("warn200"), upstream("err502"), upstream("slow"));
+        List<HasJoinedRelay.ProbeResult> results = relay.probeAll(list, 200).get(5, TimeUnit.SECONDS);
+
+        assertEquals(4, results.size());
+
+        assertEquals("ok204", results.get(0).upstreamId());
+        assertEquals(HasJoinedRelay.ProbeStatus.OK, results.get(0).status());
+        assertEquals(204, results.get(0).httpStatus());
+        assertEquals("204", results.get(0).detail());
+        assertEquals(List.of(HasJoinedRelay.PROBE_QUERY), hits.get("ok204"));
+
+        assertEquals("warn200", results.get(1).upstreamId());
+        assertEquals(HasJoinedRelay.ProbeStatus.WARN, results.get(1).status());
+        assertEquals(200, results.get(1).httpStatus());
+        assertEquals("200", results.get(1).detail());
+
+        assertEquals("err502", results.get(2).upstreamId());
+        assertEquals(HasJoinedRelay.ProbeStatus.FAIL, results.get(2).status());
+        assertEquals(502, results.get(2).httpStatus());
+        assertEquals("status 502", results.get(2).detail());
+
+        assertEquals("slow", results.get(3).upstreamId());
+        assertEquals(HasJoinedRelay.ProbeStatus.FAIL, results.get(3).status());
+        assertEquals(-1, results.get(3).httpStatus());
+        assertEquals("timeout", results.get(3).detail());
+
+        // Synthetic probes must never pollute normal login metrics.
+        for (Upstream u : list) {
+            UpstreamSnapshot snap = relay.metrics().snapshot(u.id());
+            assertEquals(0L, snap.totalAttempts(), "Metrics polluted for " + u.id());
+            assertEquals(0L, snap.sampleCount(), "Latency polluted for " + u.id());
+        }
     }
 }
