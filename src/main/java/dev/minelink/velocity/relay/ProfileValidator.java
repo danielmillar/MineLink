@@ -19,9 +19,6 @@ public final class ProfileValidator {
             return false;
         }
         String decoded = new String(rawBytes, StandardCharsets.UTF_8);
-        if (!decoded.isEmpty() && decoded.charAt(0) == '\uFEFF') {
-            decoded = decoded.substring(1);
-        }
 
         JsonElement root;
         try {

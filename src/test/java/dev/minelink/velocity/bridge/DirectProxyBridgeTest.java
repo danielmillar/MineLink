@@ -2,6 +2,8 @@ package dev.minelink.velocity.bridge;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.DataInputStream;
 import java.io.IOException;
@@ -16,10 +18,12 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Random;
 import java.util.concurrent.Callable;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.Test;
 import org.slf4j.LoggerFactory;
@@ -192,6 +196,156 @@ class DirectProxyBridgeTest {
 
             waitForZeroConnections(bridge);
         }
+    }
+
+    @Test
+    void closesTunnelWhenBackendClosesWithoutClientFin() throws Exception {
+        InetAddress loopback = InetAddress.getByAddress(new byte[] {127, 0, 0, 1});
+        byte[] kickPayload = "kicked".getBytes(StandardCharsets.UTF_8);
+
+        try (ServerSocket backend = new ServerSocket(0, 8, loopback);
+             DirectProxyBridge bridge = new DirectProxyBridge(
+                 new InetSocketAddress(loopback, 0),
+                 new InetSocketAddress(loopback, backend.getLocalPort()),
+                 3_000,
+                 150,
+                 3_000,
+                 LoggerFactory.getLogger(DirectProxyBridgeTest.class)
+             )) {
+            bridge.start();
+
+            Thread backendThread = new Thread(() -> {
+                try (Socket s = backend.accept()) {
+                    s.setSoTimeout(3_000);
+                    DataInputStream in = new DataInputStream(s.getInputStream());
+                    in.readFully(new byte[28]);
+                    s.getOutputStream().write(kickPayload);
+                    s.getOutputStream().flush();
+                } catch (IOException ignored) {
+                }
+            }, "test-backend-kick");
+            backendThread.setDaemon(true);
+            backendThread.start();
+
+            try (Socket silentClient = new Socket(loopback, bridge.port())) {
+                silentClient.setSoTimeout(3_000);
+                // Client deliberately never sends FIN or closes its write half.
+                byte[] received = silentClient.getInputStream().readAllBytes();
+                assertArrayEquals(kickPayload, received);
+                waitForZeroConnections(bridge);
+            }
+            backendThread.join(3_000);
+        }
+    }
+
+    @Test
+    void deliversKickCleanlyWhileClientIsStillSending() throws Exception {
+        InetAddress loopback = InetAddress.getByAddress(new byte[] {127, 0, 0, 1});
+        byte[] kickPayload = "You have been kicked from the server.".getBytes(StandardCharsets.UTF_8);
+
+        try (ServerSocket backend = new ServerSocket(0, 8, loopback);
+             DirectProxyBridge bridge = new DirectProxyBridge(
+                 new InetSocketAddress(loopback, 0),
+                 new InetSocketAddress(loopback, backend.getLocalPort()),
+                 LoggerFactory.getLogger(DirectProxyBridgeTest.class)
+             )) {
+            bridge.start();
+
+            Thread backendThread = new Thread(() -> {
+                try (Socket s = backend.accept()) {
+                    s.setSoTimeout(3_000);
+                    DataInputStream in = new DataInputStream(s.getInputStream());
+                    in.readFully(new byte[28]);
+                    // Wait for the first client packet, then kick without reading further packets.
+                    assertEquals('A', in.read());
+                    s.getOutputStream().write(kickPayload);
+                    s.getOutputStream().flush();
+                } catch (IOException ignored) {
+                }
+            }, "test-backend-kick-active-client");
+            backendThread.setDaemon(true);
+            backendThread.start();
+
+            try (Socket client = new Socket(loopback, bridge.port())) {
+                client.setSoTimeout(3_000);
+                OutputStream out = client.getOutputStream();
+                byte[] burst = new byte[1024];
+                java.util.Arrays.fill(burst, (byte) 'A');
+                // Keep bytes in flight while backend sends kick and closes.
+                out.write(burst);
+                out.flush();
+                byte[] received = client.getInputStream().readAllBytes();
+                assertArrayEquals(kickPayload, received);
+            }
+            backendThread.join(3_000);
+            waitForZeroConnections(bridge);
+        }
+    }
+
+    @Test
+    void expiresTunnelWhenClientStopsReading() throws Exception {
+        InetAddress loopback = InetAddress.getByAddress(new byte[] {127, 0, 0, 1});
+        byte[] chunk = new byte[64 * 1024];
+        new Random(7).nextBytes(chunk);
+        AtomicBoolean backendHitWriteError = new AtomicBoolean(false);
+        CountDownLatch tunnelEstablished = new CountDownLatch(1);
+
+        try (ServerSocket backend = new ServerSocket(0, 8, loopback);
+             DirectProxyBridge bridge = new DirectProxyBridge(
+                 new InetSocketAddress(loopback, 0),
+                 new InetSocketAddress(loopback, backend.getLocalPort()),
+                 3_000,
+                 150,
+                 200,
+                 LoggerFactory.getLogger(DirectProxyBridgeTest.class)
+             )) {
+            bridge.start();
+
+            Thread backendThread = new Thread(() -> {
+                try (Socket s = backend.accept()) {
+                    s.setSoTimeout(3_000);
+                    DataInputStream in = new DataInputStream(s.getInputStream());
+                    in.readFully(new byte[28]);
+                    tunnelEstablished.countDown();
+                    OutputStream out = s.getOutputStream();
+                    while (true) {
+                        out.write(chunk);
+                    }
+                } catch (IOException expected) {
+                    backendHitWriteError.set(true);
+                }
+            }, "test-backend-flood");
+            backendThread.setDaemon(true);
+            backendThread.start();
+
+            long t0;
+            try (Socket stalledClient = new Socket()) {
+                stalledClient.setReceiveBufferSize(4096);
+                stalledClient.connect(new InetSocketAddress(loopback, bridge.port()), 3_000);
+                assertTrue(tunnelEstablished.await(3, TimeUnit.SECONDS), "Tunnel did not establish");
+                t0 = System.nanoTime();
+                // Client deliberately never reads or closes.
+                waitForZeroConnections(bridge);
+            }
+            long elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - t0);
+            backendThread.join(3_000);
+            assertTrue(backendHitWriteError.get(), "Expected stalled client backpressure to close backend");
+            assertTrue(elapsedMs >= 150, "Expected write-stall timeout to expire rather than drain, elapsedMs=" + elapsedMs);
+        }
+    }
+
+    @Test
+    void rejectsUnresolvedBindOrTargetAddresses() throws Exception {
+        InetSocketAddress resolved = new InetSocketAddress(InetAddress.getByAddress(new byte[] {127, 0, 0, 1}), 0);
+        InetSocketAddress unresolved = InetSocketAddress.createUnresolved("nonexistent.invalid", 25577);
+        assertThrows(
+            IllegalArgumentException.class,
+            () -> new DirectProxyBridge(unresolved, resolved, LoggerFactory.getLogger(DirectProxyBridgeTest.class))
+        );
+        assertThrows(
+            IllegalArgumentException.class,
+            () -> new DirectProxyBridge(resolved, unresolved, LoggerFactory.getLogger(DirectProxyBridgeTest.class))
+        );
     }
 
     private static void waitForZeroConnections(DirectProxyBridge bridge) throws InterruptedException {

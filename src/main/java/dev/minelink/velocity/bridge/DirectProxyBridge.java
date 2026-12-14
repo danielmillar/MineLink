@@ -20,15 +20,22 @@ import org.slf4j.Logger;
 public final class DirectProxyBridge implements AutoCloseable {
 
     private static final int BUFFER_SIZE = 16 * 1024;
+    private static final int DISCARD_BUFFER_SIZE = 4 * 1024;
     private static final long DEFAULT_CONNECT_TIMEOUT_MS = 3_000;
-    private static final long SELECT_TIMEOUT_WHEN_CONNECTING_MS = 250;
+    private static final long DEFAULT_DRAIN_TIMEOUT_MS = 5_000;
+    private static final long DEFAULT_WRITE_STALL_TIMEOUT_MS = 30_000;
+    private static final long MAX_TIMED_SELECT_MS = 250;
 
     private final InetSocketAddress boundAddress;
     private final InetSocketAddress targetAddress;
     private final long connectTimeoutNanos;
+    private final long drainTimeoutNanos;
+    private final long writeStallTimeoutNanos;
+    private final long timedSelectMs;
     private final Logger logger;
     private final ServerSocketChannel serverChannel;
     private final Selector selector;
+    private final ByteBuffer discardBuffer = ByteBuffer.allocate(DISCARD_BUFFER_SIZE);
     private final Set<Tunnel> tunnels = ConcurrentHashMap.newKeySet();
     private final AtomicBoolean closed = new AtomicBoolean(false);
     private final Thread worker;
@@ -38,18 +45,40 @@ public final class DirectProxyBridge implements AutoCloseable {
         InetSocketAddress targetAddress,
         Logger logger
     ) throws IOException {
-        this(bindAddress, targetAddress, DEFAULT_CONNECT_TIMEOUT_MS, logger);
+        this(
+            bindAddress,
+            targetAddress,
+            DEFAULT_CONNECT_TIMEOUT_MS,
+            DEFAULT_DRAIN_TIMEOUT_MS,
+            DEFAULT_WRITE_STALL_TIMEOUT_MS,
+            logger
+        );
     }
 
     DirectProxyBridge(
         InetSocketAddress bindAddress,
         InetSocketAddress targetAddress,
         long connectTimeoutMs,
+        long drainTimeoutMs,
+        long writeStallTimeoutMs,
         Logger logger
     ) throws IOException {
         Objects.requireNonNull(bindAddress, "bindAddress");
         this.targetAddress = Objects.requireNonNull(targetAddress, "targetAddress");
-        this.connectTimeoutNanos = TimeUnit.MILLISECONDS.toNanos(Math.max(100, connectTimeoutMs));
+        if (bindAddress.isUnresolved()) {
+            throw new IllegalArgumentException("Unresolved bind address: " + bindAddress.getHostString());
+        }
+        if (targetAddress.isUnresolved()) {
+            throw new IllegalArgumentException("Unresolved target address: " + targetAddress.getHostString());
+        }
+        long clampedConnectMs = Math.max(100, connectTimeoutMs);
+        long clampedDrainMs = Math.max(100, drainTimeoutMs);
+        long clampedWriteStallMs = Math.max(100, writeStallTimeoutMs);
+        this.connectTimeoutNanos = TimeUnit.MILLISECONDS.toNanos(clampedConnectMs);
+        this.drainTimeoutNanos = TimeUnit.MILLISECONDS.toNanos(clampedDrainMs);
+        this.writeStallTimeoutNanos = TimeUnit.MILLISECONDS.toNanos(clampedWriteStallMs);
+        long minTimeoutMs = Math.min(clampedConnectMs, Math.min(clampedDrainMs, clampedWriteStallMs));
+        this.timedSelectMs = Math.min(MAX_TIMED_SELECT_MS, Math.max(25, minTimeoutMs / 2));
         this.logger = Objects.requireNonNull(logger, "logger");
 
         ServerSocketChannel server = null;
@@ -117,9 +146,9 @@ public final class DirectProxyBridge implements AutoCloseable {
     private void eventLoop() {
         try {
             while (!closed.get()) {
-                boolean hasConnecting = hasConnectingTunnels();
-                if (hasConnecting) {
-                    selector.select(SELECT_TIMEOUT_WHEN_CONNECTING_MS);
+                boolean hasTimedWork = hasTimedTunnels();
+                if (hasTimedWork) {
+                    selector.select(timedSelectMs);
                 } else {
                     selector.select();
                 }
@@ -155,8 +184,8 @@ public final class DirectProxyBridge implements AutoCloseable {
                     }
                 }
 
-                if (hasConnecting) {
-                    expireStalledConnects();
+                if (hasTimedWork) {
+                    expireDeadlines();
                 }
             }
         } catch (IOException e) {
@@ -211,19 +240,23 @@ public final class DirectProxyBridge implements AutoCloseable {
         }
     }
 
-    private boolean hasConnectingTunnels() {
+    private boolean hasTimedTunnels() {
         for (Tunnel tunnel : tunnels) {
-            if (tunnel.connecting) {
+            if (tunnel.connecting || tunnel.backendEof || tunnel.clientWriteStalled) {
                 return true;
             }
         }
         return false;
     }
 
-    private void expireStalledConnects() {
+    private void expireDeadlines() {
         long now = System.nanoTime();
         for (Tunnel tunnel : tunnels) {
             if (tunnel.connecting && now - tunnel.connectDeadlineNanos >= 0) {
+                tunnel.close();
+            } else if (tunnel.backendEof && now - tunnel.drainDeadlineNanos >= 0) {
+                tunnel.close();
+            } else if (tunnel.clientWriteStalled && now - tunnel.clientWriteDeadlineNanos >= 0) {
                 tunnel.close();
             }
         }
@@ -259,6 +292,9 @@ public final class DirectProxyBridge implements AutoCloseable {
         boolean backendEof;
         boolean clientOutputShutdown;
         boolean backendOutputShutdown;
+        boolean clientWriteStalled;
+        long drainDeadlineNanos;
+        long clientWriteDeadlineNanos;
         boolean closed;
 
         Tunnel(
@@ -308,24 +344,30 @@ public final class DirectProxyBridge implements AutoCloseable {
 
                 if (key == clientKey) {
                     if (key.isReadable()) {
-                        if (readInto(client, toBackend)) {
-                            clientEof = true;
-                        }
-                        if (!connecting) {
-                            flush(backend, toBackend);
+                        if (backendEof) {
+                            if (discardFrom(client)) {
+                                clientEof = true;
+                            }
+                        } else {
+                            if (readInto(client, toBackend)) {
+                                clientEof = true;
+                            }
+                            if (!connecting) {
+                                flush(backend, toBackend);
+                            }
                         }
                     }
                     if (!closed && key.isValid() && key.isWritable()) {
-                        flush(client, toClient);
+                        flushToClient();
                     }
                 } else if (key == backendKey) {
                     if (key.isReadable()) {
                         if (readInto(backend, toClient)) {
-                            backendEof = true;
+                            onBackendEof();
                         }
-                        flush(client, toClient);
+                        flushToClient();
                     }
-                    if (!closed && key.isValid() && key.isWritable()) {
+                    if (!closed && key.isValid() && key.isWritable() && !backendEof) {
                         flush(backend, toBackend);
                     }
                 }
@@ -335,6 +377,40 @@ public final class DirectProxyBridge implements AutoCloseable {
                 }
             } catch (IOException e) {
                 close();
+            }
+        }
+
+        private void onBackendEof() {
+            if (backendEof) {
+                return;
+            }
+            backendEof = true;
+            drainDeadlineNanos = System.nanoTime() + drainTimeoutNanos;
+            closeBackend();
+        }
+
+        private void closeBackend() {
+            if (backendKey != null) {
+                backendKey.cancel();
+                backendKey = null;
+            }
+            closeQuietly(backend);
+        }
+
+        private boolean discardFrom(SocketChannel src) throws IOException {
+            discardBuffer.clear();
+            return src.read(discardBuffer) < 0;
+        }
+
+        private void flushToClient() throws IOException {
+            int written = flush(client, toClient);
+            if (toClient.hasRemaining()) {
+                if (written > 0 || !clientWriteStalled) {
+                    clientWriteStalled = true;
+                    clientWriteDeadlineNanos = System.nanoTime() + writeStallTimeoutNanos;
+                }
+            } else {
+                clientWriteStalled = false;
             }
         }
 
@@ -349,13 +425,16 @@ public final class DirectProxyBridge implements AutoCloseable {
             return read < 0;
         }
 
-        private void flush(SocketChannel dst, ByteBuffer buf) throws IOException {
+        private int flush(SocketChannel dst, ByteBuffer buf) throws IOException {
+            int total = 0;
             while (buf.hasRemaining()) {
                 int written = dst.write(buf);
                 if (written <= 0) {
                     break;
                 }
+                total += written;
             }
+            return total;
         }
 
         private void updateInterests() throws IOException {
@@ -363,17 +442,33 @@ public final class DirectProxyBridge implements AutoCloseable {
                 return;
             }
 
+            if (backendEof) {
+                if (!toClient.hasRemaining() && !clientOutputShutdown) {
+                    client.shutdownOutput();
+                    clientOutputShutdown = true;
+                }
+                if (clientOutputShutdown && clientEof) {
+                    close();
+                    return;
+                }
+                int clientOps = 0;
+                if (!clientEof) {
+                    // Drain/discard in-flight client bytes until FIN so close() does not emit TCP RST
+                    // ahead of a disconnect packet; bounded by drainDeadlineNanos.
+                    clientOps |= SelectionKey.OP_READ;
+                }
+                if (toClient.hasRemaining()) {
+                    clientOps |= SelectionKey.OP_WRITE;
+                }
+                if (clientKey != null && clientKey.isValid()) {
+                    clientKey.interestOps(clientOps);
+                }
+                return;
+            }
+
             if (clientEof && !toBackend.hasRemaining() && !backendOutputShutdown) {
                 backend.shutdownOutput();
                 backendOutputShutdown = true;
-            }
-            if (backendEof && !toClient.hasRemaining() && !clientOutputShutdown) {
-                client.shutdownOutput();
-                clientOutputShutdown = true;
-            }
-            if (clientOutputShutdown && backendOutputShutdown) {
-                close();
-                return;
             }
 
             int clientOps = 0;
@@ -385,7 +480,7 @@ public final class DirectProxyBridge implements AutoCloseable {
             }
 
             int backendOps = 0;
-            if (!backendEof && toClient.remaining() < toClient.capacity()) {
+            if (toClient.remaining() < toClient.capacity()) {
                 backendOps |= SelectionKey.OP_READ;
             }
             if (toBackend.hasRemaining()) {

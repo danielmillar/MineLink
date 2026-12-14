@@ -185,6 +185,12 @@ class LocalSessionServerTest {
         assertEquals(List.of("minehut", "minekeep"), arrivalOrder);
         assertEquals(List.of(rawQuery), hits.get("minehut"));
         assertEquals(List.of(rawQuery), hits.get("minekeep"));
+
+        // Velocity 4.4.0 / Minecraft 26.4+ sends a 40-char uppercase Base32Hex serverId.
+        String query264 = "username=Notch&serverId=0123456789ABCDEFGHIJKLMNOPQRSTUV01234567";
+        HttpResponse<byte[]> res264 = getHasJoined(query264);
+        assertEquals(200, res264.statusCode());
+        assertEquals(query264, hits.get("minekeep").get(1));
     }
 
     @Test

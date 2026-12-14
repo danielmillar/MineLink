@@ -126,6 +126,7 @@ public final class MineLinkCommand implements SimpleCommand {
 
         source.sendMessage(field("Deadline", config.deadlineMs() + "ms"));
 
+        String bridgeError = plugin.directBridgeError();
         if (plugin.isDirectBridgeActive()) {
             InetSocketAddress bound = plugin.directBridgeBoundAddress();
             InetSocketAddress target = plugin.directBridgeTargetAddress();
@@ -135,10 +136,16 @@ public final class MineLinkCommand implements SimpleCommand {
                 .append(Component.text(formatAddress(bound) + " → " + formatAddress(target), VALUE))
                 .append(Component.text(" (" + active + " active)", MUTED))
                 .build());
-        } else if (plugin.directBridgeError() != null) {
+            if (bridgeError != null) {
+                source.sendMessage(Component.text()
+                    .append(Component.text("Direct bridge error: ", MUTED))
+                    .append(Component.text(bridgeError, ERROR))
+                    .build());
+            }
+        } else if (bridgeError != null) {
             source.sendMessage(Component.text()
                 .append(Component.text("Direct bridge: ", MUTED))
-                .append(Component.text("Error (" + plugin.directBridgeError() + ")", ERROR))
+                .append(Component.text("Error (" + bridgeError + ")", ERROR))
                 .build());
         } else {
             source.sendMessage(Component.text()
