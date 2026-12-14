@@ -1,12 +1,16 @@
 package dev.minelink.velocity.relay;
 
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 import java.util.List;
+import java.util.UUID;
 import org.junit.jupiter.api.Test;
 
 class ProfileValidatorTest {
@@ -25,7 +29,18 @@ class ProfileValidatorTest {
         String notch = new String(readFixture(), StandardCharsets.UTF_8).trim();
         String withExtra = notch.substring(0, notch.length() - 1)
             + ",\n  \"futureField\" : {\"x\": 1}\n}";
-        assertTrue(ProfileValidator.isValid(withExtra.getBytes(StandardCharsets.UTF_8)));
+        byte[] bytes = withExtra.getBytes(StandardCharsets.UTF_8);
+        assertTrue(ProfileValidator.isValid(bytes));
+
+        ProfileValidator.ValidatedProfile parsed = ProfileValidator.parse(bytes);
+        assertNotNull(parsed);
+        assertEquals(UUID.fromString("069a79f4-44e9-4726-a5be-fca90e38aaf5"), parsed.uuid());
+        assertEquals("Notch", parsed.name());
+
+        String upperId = "{\"id\":\"069A79F444E94726A5BEFCA90E38AAF5\",\"name\":\"Notch\",\"properties\":[]}";
+        ProfileValidator.ValidatedProfile upperParsed = ProfileValidator.parse(upperId.getBytes(StandardCharsets.UTF_8));
+        assertNotNull(upperParsed);
+        assertEquals(UUID.fromString("069a79f4-44e9-4726-a5be-fca90e38aaf5"), upperParsed.uuid());
     }
 
     @Test
@@ -77,7 +92,9 @@ class ProfileValidatorTest {
 
         for (String body : invalid) {
             assertFalse(ProfileValidator.isValid(body.getBytes(StandardCharsets.UTF_8)), "Expected invalid: " + body);
+            assertNull(ProfileValidator.parse(body.getBytes(StandardCharsets.UTF_8)), "Expected null parse: " + body);
         }
+        assertNull(ProfileValidator.parse(null));
         String deeplyNested = "[".repeat(10_000) + "]".repeat(10_000);
         assertFalse(ProfileValidator.isValid(deeplyNested.getBytes(StandardCharsets.UTF_8)));
     }

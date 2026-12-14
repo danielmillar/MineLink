@@ -5,6 +5,8 @@ import com.google.gson.JsonObject;
 import com.google.gson.JsonParseException;
 import com.google.gson.JsonParser;
 import java.nio.charset.StandardCharsets;
+import java.util.Objects;
+import java.util.UUID;
 import java.util.regex.Pattern;
 
 public final class ProfileValidator {
@@ -12,11 +14,22 @@ public final class ProfileValidator {
     // Mojang's session server uses an undashed 32-hex UUID. Velocity's GameProfile parser rejects any other length.
     private static final Pattern UNDASHED_UUID = Pattern.compile("^[0-9a-fA-F]{32}$");
 
+    public record ValidatedProfile(UUID uuid, String name) {
+        public ValidatedProfile {
+            Objects.requireNonNull(uuid, "uuid");
+            Objects.requireNonNull(name, "name");
+        }
+    }
+
     private ProfileValidator() {}
 
     public static boolean isValid(byte[] rawBytes) {
+        return parse(rawBytes) != null;
+    }
+
+    public static ValidatedProfile parse(byte[] rawBytes) {
         if (rawBytes == null || rawBytes.length == 0) {
-            return false;
+            return null;
         }
         String decoded = new String(rawBytes, StandardCharsets.UTF_8);
 
@@ -24,33 +37,39 @@ public final class ProfileValidator {
         try {
             root = JsonParser.parseString(decoded);
         } catch (JsonParseException | IllegalStateException | StackOverflowError e) {
-            return false;
+            return null;
         }
         if (root == null || !root.isJsonObject()) {
-            return false;
+            return null;
         }
 
         JsonObject obj = root.getAsJsonObject();
         String id = strictString(obj.get("id"));
         if (id == null || !UNDASHED_UUID.matcher(id).matches()) {
-            return false;
+            return null;
         }
 
         String name = strictString(obj.get("name"));
         if (name == null || name.isEmpty() || name.length() > 64) {
-            return false;
+            return null;
         }
 
         JsonElement properties = obj.get("properties");
         if (properties == null || !properties.isJsonArray()) {
-            return false;
+            return null;
         }
         for (JsonElement element : properties.getAsJsonArray()) {
             if (!isValidProperty(element)) {
-                return false;
+                return null;
             }
         }
-        return true;
+        return new ValidatedProfile(parseUndashedUuid(id), name);
+    }
+
+    private static UUID parseUndashedUuid(String hex) {
+        long msb = Long.parseUnsignedLong(hex, 0, 16, 16);
+        long lsb = Long.parseUnsignedLong(hex, 16, 32, 16);
+        return new UUID(msb, lsb);
     }
 
     // Velocity copies properties into an ImmutableList (no nulls) and requires string name and value.

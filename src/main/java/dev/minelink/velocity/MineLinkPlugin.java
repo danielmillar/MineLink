@@ -3,7 +3,10 @@ package dev.minelink.velocity;
 import com.google.inject.Inject;
 import com.velocitypowered.api.command.CommandManager;
 import com.velocitypowered.api.command.CommandMeta;
+import com.velocitypowered.api.event.EventManager;
 import com.velocitypowered.api.event.Subscribe;
+import com.velocitypowered.api.event.connection.DisconnectEvent;
+import com.velocitypowered.api.event.connection.PostLoginEvent;
 import com.velocitypowered.api.event.proxy.ListenerBoundEvent;
 import com.velocitypowered.api.event.proxy.ProxyInitializeEvent;
 import com.velocitypowered.api.event.proxy.ProxyReloadEvent;
@@ -11,20 +14,33 @@ import com.velocitypowered.api.event.proxy.ProxyShutdownEvent;
 import com.velocitypowered.api.network.ListenerType;
 import com.velocitypowered.api.plugin.Plugin;
 import com.velocitypowered.api.plugin.annotation.DataDirectory;
+import com.velocitypowered.api.proxy.Player;
 import com.velocitypowered.api.proxy.ProxyServer;
+import dev.minelink.velocity.api.MineLinkApi;
+import dev.minelink.velocity.api.MineLinkProvider;
+import dev.minelink.velocity.api.PlayerUpstreamAuthenticatedEvent;
+import dev.minelink.velocity.api.UpstreamSnapshot;
 import dev.minelink.velocity.bridge.DirectProxyBridge;
 import dev.minelink.velocity.command.MineLinkCommand;
 import dev.minelink.velocity.config.DirectBridgeConfig;
 import dev.minelink.velocity.config.MineLinkConfig;
 import dev.minelink.velocity.relay.HasJoinedRelay;
 import dev.minelink.velocity.relay.LocalSessionServer;
+import dev.minelink.velocity.relay.UpstreamMetrics;
+import dev.minelink.velocity.relay.UpstreamTracker;
 import java.io.IOException;
 import java.net.Inet6Address;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import org.slf4j.Logger;
 
@@ -55,6 +71,11 @@ public final class MineLinkPlugin {
     private final Logger logger;
     private final Path dataDirectory;
     private final AtomicReference<MineLinkConfig> configRef = new AtomicReference<>(MineLinkConfig.defaults());
+    private final AtomicBoolean debugEnabled = new AtomicBoolean(false);
+    private final AtomicBoolean probeInFlight = new AtomicBoolean(false);
+    private final UpstreamTracker upstreamTracker = new UpstreamTracker();
+    private final UpstreamMetrics upstreamMetrics = new UpstreamMetrics();
+    private final MineLinkApi api = new MineLinkApiImpl();
     private final Object bridgeLock = new Object();
 
     private volatile HasJoinedRelay relay;
@@ -82,6 +103,7 @@ public final class MineLinkPlugin {
             return;
         }
         configRef.set(config);
+        debugEnabled.set(config.debug());
 
         if (!proxy.getConfiguration().isOnlineMode()) {
             logger.warn("Velocity online-mode is false; session verification is bypassed until online-mode = true.");
@@ -101,9 +123,15 @@ public final class MineLinkPlugin {
         }
 
         try {
-            HasJoinedRelay newRelay = new HasJoinedRelay();
+            HasJoinedRelay newRelay = new HasJoinedRelay(upstreamMetrics);
             this.relay = newRelay;
-            LocalSessionServer newServer = new LocalSessionServer(configRef::get, newRelay, logger);
+            LocalSessionServer newServer = new LocalSessionServer(
+                configRef::get,
+                newRelay,
+                logger,
+                debugEnabled::get,
+                match -> upstreamTracker.recordPending(match.playerId(), match.upstream())
+            );
             this.sessionServer = newServer;
             newServer.start();
         } catch (IOException e) {
@@ -115,6 +143,7 @@ public final class MineLinkPlugin {
         LocalSessionServer activeServer = this.sessionServer;
         System.setProperty(SESSION_SERVER_PROPERTY, activeServer.sessionServerUrl());
         this.status = Status.ACTIVE;
+        MineLinkProvider.register(this.api);
         registerCommand();
 
         logger.info(
@@ -145,6 +174,38 @@ public final class MineLinkPlugin {
     }
 
     @Subscribe
+    public void onPostLogin(PostLoginEvent event) {
+        if (status != Status.ACTIVE) {
+            return;
+        }
+        Player player = event.getPlayer();
+        Optional<UpstreamTracker.Attribution> promoted = upstreamTracker.promoteOnLogin(player.getUniqueId());
+        if (promoted.isPresent()) {
+            UpstreamTracker.Attribution attr = promoted.get();
+            EventManager eventManager = proxy.getEventManager();
+            if (eventManager != null) {
+                eventManager.fireAndForget(new PlayerUpstreamAuthenticatedEvent(
+                    player,
+                    player.getUniqueId(),
+                    player.getUsername(),
+                    attr.upstream(),
+                    attr.authenticatedAt()
+                ));
+            }
+        }
+    }
+
+    @Subscribe
+    public void onDisconnect(DisconnectEvent event) {
+        UUID playerId = event.getPlayer().getUniqueId();
+        if (event.getLoginStatus() == DisconnectEvent.LoginStatus.CONFLICTING_LOGIN) {
+            upstreamTracker.removePending(playerId);
+        } else {
+            upstreamTracker.removeOnDisconnect(playerId);
+        }
+    }
+
+    @Subscribe
     public void onProxyReload(ProxyReloadEvent event) {
         ReloadResult result = reloadConfig();
         if (result.ok()) {
@@ -171,6 +232,7 @@ public final class MineLinkPlugin {
                 logger.warn(warning);
             });
             configRef.set(reloaded);
+            debugEnabled.set(reloaded.debug());
             if (status == Status.ACTIVE) {
                 String bridgeErr = reconcileDirectBridge(reloaded.directBridge());
                 if (bridgeErr != null) {
@@ -221,6 +283,107 @@ public final class MineLinkPlugin {
 
     public String directBridgeError() {
         return directBridgeError;
+    }
+
+    public MineLinkApi api() {
+        return api;
+    }
+
+    public Optional<UpstreamTracker.Attribution> attributionOf(UUID playerId) {
+        return upstreamTracker.attributionOf(playerId);
+    }
+
+    public Map<String, Integer> onlineCountsByUpstream() {
+        return upstreamTracker.onlineCountsByUpstream(configRef.get().order());
+    }
+
+    public Map<String, UpstreamSnapshot> upstreamStats() {
+        return upstreamMetrics.snapshots(configRef.get().order());
+    }
+
+    public boolean isDebugEnabled() {
+        return debugEnabled.get();
+    }
+
+    public void setDebugEnabled(boolean enabled) {
+        debugEnabled.set(enabled);
+    }
+
+    public boolean toggleDebug() {
+        while (true) {
+            boolean current = debugEnabled.get();
+            boolean next = !current;
+            if (debugEnabled.compareAndSet(current, next)) {
+                return next;
+            }
+        }
+    }
+
+    public Optional<Player> findOnlinePlayer(String username) {
+        Optional<Player> found = proxy.getPlayer(username);
+        return found != null ? found : Optional.empty();
+    }
+
+    public List<String> onlinePlayerNames() {
+        Collection<Player> players = proxy.getAllPlayers();
+        if (players == null || players.isEmpty()) {
+            return List.of();
+        }
+        List<String> names = new ArrayList<>(players.size());
+        for (Player player : players) {
+            if (player != null && player.getUsername() != null) {
+                names.add(player.getUsername());
+            }
+        }
+        return List.copyOf(names);
+    }
+
+    /**
+     * Starts an asynchronous diagnostic probe against all configured upstreams in {@code order}.
+     * Returns empty if another probe is already in flight.
+     */
+    public Optional<CompletableFuture<List<HasJoinedRelay.ProbeResult>>> startDiagnosticProbe() {
+        if (!probeInFlight.compareAndSet(false, true)) {
+            return Optional.empty();
+        }
+        try {
+            MineLinkConfig config = configRef.get();
+            HasJoinedRelay activeRelay = this.relay;
+            if (activeRelay != null) {
+                CompletableFuture<List<HasJoinedRelay.ProbeResult>> future =
+                    activeRelay.probeAll(config.orderedUpstreams(), config.upstreamTimeoutMs())
+                        .whenComplete((ignored, ex) -> probeInFlight.set(false));
+                return Optional.of(future);
+            }
+            HasJoinedRelay tempRelay = new HasJoinedRelay();
+            CompletableFuture<List<HasJoinedRelay.ProbeResult>> future =
+                tempRelay.probeAll(config.orderedUpstreams(), config.upstreamTimeoutMs())
+                    .whenComplete((ignored, ex) -> {
+                        probeInFlight.set(false);
+                        CompletableFuture.runAsync(tempRelay::close);
+                    });
+            return Optional.of(future);
+        } catch (RuntimeException e) {
+            probeInFlight.set(false);
+            throw e;
+        }
+    }
+
+    private final class MineLinkApiImpl implements MineLinkApi {
+        @Override
+        public Optional<String> upstreamOf(UUID playerId) {
+            return upstreamTracker.upstreamOf(playerId);
+        }
+
+        @Override
+        public Map<String, Integer> onlineCountsByUpstream() {
+            return MineLinkPlugin.this.onlineCountsByUpstream();
+        }
+
+        @Override
+        public Map<String, UpstreamSnapshot> upstreamStats() {
+            return MineLinkPlugin.this.upstreamStats();
+        }
     }
 
     private String reconcileDirectBridge(DirectBridgeConfig nextConfig) {
@@ -347,6 +510,9 @@ public final class MineLinkPlugin {
 
     private void shutdownResources() {
         status = Status.NOT_STARTED;
+        MineLinkProvider.unregister(this.api);
+        upstreamTracker.clear();
+        upstreamMetrics.reset();
         synchronized (bridgeLock) {
             DirectProxyBridge bridge = this.directBridge;
             this.directBridge = null;
