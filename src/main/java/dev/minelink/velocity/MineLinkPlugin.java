@@ -48,7 +48,7 @@ import org.slf4j.Logger;
     id = "minelink",
     name = "MineLink",
     version = BuildConstants.VERSION,
-    description = "Local multi-upstream session verifier for Minehut and MineKeep on Velocity",
+    description = "Self-hosted multi-upstream session verifier, PROXY v2 bridge, and auth diagnostics for Velocity (Minehut, MineKeep, Mojang, and custom session servers)",
     authors = {"Daniel Millar"}
 )
 public final class MineLinkPlugin {

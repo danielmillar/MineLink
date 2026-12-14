@@ -6,17 +6,25 @@
 
 # MineLink
 
-MineLink is a Velocity plugin that verifies player logins against both [Minehut](https://minehut.com) and [MineKeep](https://minekeep.net) directly from your own proxy—no third-party session relay, no custom proxy fork. It can also let regular Mojang accounts join directly alongside them, through an optional built-in PROXY protocol bridge.
+MineLink is a self-hosted multi-upstream authentication, diagnostics, and PROXY v2 bridge plugin for Velocity. It verifies player logins directly from your own proxy across [Minehut](https://minehut.com), [MineKeep](https://minekeep.net), Mojang, and any custom HTTPS `hasJoined` session servers—with no third-party session relay and no custom proxy fork.
 
-Any hosted relay sits in a position of complete trust: whoever runs the session server can vouch for any player on every server pointing at it. Moving that lookup inside your proxy takes the middleman out. Your Velocity instance talks straight to Minehut and MineKeep (and Mojang, if you enable it) over HTTPS, and because the plugin relies only on public Velocity APIs, you stay on upstream Velocity 3.4+ or 4.x and update normally when PaperMC cuts a release.
+Any hosted relay sits in a position of complete trust: whoever runs the session server can vouch for any player on every server pointing at it. Moving that lookup inside your proxy takes the middleman out. Your Velocity instance talks straight to your configured upstreams over HTTPS, and because the plugin has zero runtime dependencies and relies only on public Velocity APIs, you stay on upstream Velocity 3.4+ or 4.x and update normally when PaperMC cuts a release.
 
 MineLink is an independent project and isn't affiliated with Minehut, MineKeep, PaperMC, or Mojang.
+
+## Features
+
+- **Multi-upstream session verification:** Staggered hedging, strict profile JSON validation, temporary failure demotion during upstream outages, accurate `204` vs `503` disconnect semantics, and optional per-upstream `&ip=` stripping (`prevent-client-proxy-connections` compatibility).
+- **Built-in direct PROXY v2 bridge:** Optional non-blocking TCP bridge with live-reloadable global and per-IP connection limits so direct Mojang clients can join alongside `haproxy-protocol = true`.
+- **Player upstream attribution & Java API:** Tracks which upstream verified each online player (`/minelink who`, live counts in `/minelink status`) and exposes a zero-dependency Java API plus an async Velocity event (`dev.minelink.velocity.api`).
+- **Live diagnostics & telemetry:** Per-upstream match/miss/error counters, rolling avg/p95 latency, asynchronous `/minelink test` reachability probes, and live-toggleable `/minelink debug` logging.
+- **Built-in presets & custom upstreams:** Ships with `minehut`, `minekeep`, and `mojang` presets out of the box, and supports adding or overriding any trusted HTTPS `hasJoined` endpoint.
 
 ## How it works
 
 When Velocity boots, it fires `ProxyInitializeEvent` before opening its listening socket or loading `InitialLoginSessionHandler`. MineLink catches that window and starts a lightweight HTTP server bound strictly to `127.0.0.1` on an OS-assigned port. It then points `mojang.sessionserver` at that local URL, behind a fresh 16-byte random hex token (`/session/minecraft/hasJoined` under a 32-character secret) generated on every boot—nothing off the machine can reach the socket, and other local processes can't guess the route.
 
-From there, Velocity verifies joins the same way it would against Mojang—just aimed at loopback instead. **Upstream order** decides which network gets asked first (`minehut`, then `minekeep` by default). If the first network answers `204` or fails, the next one fires right away. If it stalls past `stagger-ms` (`250 ms` by default), the next upstream starts in parallel while the first keeps running, so a slow response from one network doesn't stall joins from the other. Fast Minehut logins never touch MineKeep at all. If an upstream fails `demote-after-failures` times in a row (timeouts, bad HTTP statuses, invalid `200` bodies, I/O errors, or deadline hits), MineLink temporarily demotes it to the back of the lookup order for `demote-cooldown-ms` so healthy upstreams answer immediately—while still checking the demoted upstream if every healthy upstream returns `204`, and restoring it immediately on any clean `200` or `204`.
+From there, Velocity verifies joins the same way it would against Mojang—just aimed at loopback instead. **Upstream order** decides which session server gets asked first (`minehut`, then `minekeep` by default). If the first upstream answers `204` or fails, the next one fires right away. If it stalls past `stagger-ms` (`250 ms` by default), the next upstream starts in parallel while the first keeps running, so a slow response from one upstream doesn't stall joins from another. Fast primary logins never touch fallback upstreams at all. If an upstream fails `demote-after-failures` times in a row (timeouts, bad HTTP statuses, invalid `200` bodies, I/O errors, or deadline hits), MineLink temporarily demotes it to the back of the lookup order for `demote-cooldown-ms` so healthy upstreams answer immediately—while still checking the demoted upstream if every healthy upstream returns `204`, and restoring it immediately on any clean `200` or `204`.
 
 Before accepting any `200`, the plugin checks that the JSON body has an undashed 32-character hex `id`, a non-empty `name` up to 64 characters, and a `properties` array of objects with string `name` and `value` fields (plus an optional `signature` that's a string or `null`). HTML error or challenge pages fail that check and fall through instead of breaking Velocity's parser. Once an upstream matches, any remaining in-flight lookups are cancelled and the raw response bytes go straight back to Velocity untouched—Mojang skin signatures and any extra fields survive intact. The original query string goes out verbatim with `User-Agent: minelink/<version>` (except upstreams listed in `strip-ip-upstreams`, which have only the `ip` parameter removed), and redirects are never followed.
 
@@ -103,9 +111,9 @@ bind = "0.0.0.0:25566"
 - Reloading with `/minelink reload` leaves the bridge running without disconnecting players if `bind` and `target` haven't changed—changes to `max-connections` and `max-connections-per-ip` apply live. Changing `bind` or `target` restarts the bridge and drops connections already open through it; setting `enabled = false` stops it.
 - If you keep `prevent-client-proxy-connections = true` in `velocity.toml` for direct Mojang players, add `strip-ip-upstreams = ["minehut", "minekeep"]` in `config.toml` so Velocity's `&ip=` parameter is stripped only for MITM upstreams while `mojang` still receives it verbatim. MineLink logs a one-time warning if it sees `&ip=` headed to `minehut` or `minekeep` without stripping configured.
 
-### Custom upstreams
+### Built-in presets and custom upstreams
 
-`minehut`, `minekeep`, and `mojang` are built in. `mojang` (`https://sessionserver.mojang.com/session/minecraft/hasJoined`) is only queried when you list it in `order`, which the default config doesn't, because Minehut and MineKeep forbid bypassing their proxies; check your host's rules before enabling it. If an upstream ever changes its endpoint—or your setup allows another session server—add or override it under `[upstreams]` and list its ID in `order`:
+`minehut`, `minekeep`, and `mojang` are built in (`order` defaults to `["minehut", "minekeep"]`). `mojang` (`https://sessionserver.mojang.com/session/minecraft/hasJoined`) is only queried when you list it in `order`—check your upstream network's rules before enabling direct joins alongside Minehut or MineKeep. To add another session server or override a built-in endpoint, define it under `[upstreams]` and list its ID in `order`:
 
 ```toml
 order = ["minehut", "custom", "minekeep"]
