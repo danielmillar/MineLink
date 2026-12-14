@@ -38,6 +38,16 @@ class ProfileValidatorTest {
         System.arraycopy(raw, 0, withBom, 3, raw.length);
 
         assertTrue(ProfileValidator.isValid(withBom));
+
+        byte[] withDoubleBom = new byte[raw.length + 6];
+        withDoubleBom[0] = (byte) 0xEF;
+        withDoubleBom[1] = (byte) 0xBB;
+        withDoubleBom[2] = (byte) 0xBF;
+        withDoubleBom[3] = (byte) 0xEF;
+        withDoubleBom[4] = (byte) 0xBB;
+        withDoubleBom[5] = (byte) 0xBF;
+        System.arraycopy(raw, 0, withDoubleBom, 6, raw.length);
+        assertFalse(ProfileValidator.isValid(withDoubleBom));
     }
 
     @Test

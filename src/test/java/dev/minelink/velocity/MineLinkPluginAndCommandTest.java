@@ -11,9 +11,11 @@ import com.velocitypowered.api.command.CommandManager;
 import com.velocitypowered.api.command.CommandMeta;
 import com.velocitypowered.api.command.CommandSource;
 import com.velocitypowered.api.command.SimpleCommand;
+import com.velocitypowered.api.event.proxy.ListenerBoundEvent;
 import com.velocitypowered.api.event.proxy.ProxyInitializeEvent;
 import com.velocitypowered.api.event.proxy.ProxyReloadEvent;
 import com.velocitypowered.api.event.proxy.ProxyShutdownEvent;
+import com.velocitypowered.api.network.ListenerType;
 import com.velocitypowered.api.proxy.ProxyServer;
 import com.velocitypowered.api.proxy.config.ProxyConfig;
 import dev.minelink.velocity.command.MineLinkCommand;
@@ -225,6 +227,152 @@ class MineLinkPluginAndCommandTest {
                     """.formatted(bridgePort));
                 cmd.execute(invocation(stubSource(true, new ArrayList<>()), "reload"));
                 assertFalse(plugin.isDirectBridgeActive());
+            } finally {
+                plugin.onProxyShutdown(new ProxyShutdownEvent());
+            }
+        }
+    }
+
+    @Test
+    void usesListenerBoundAddressOverVelocityTomlAndSurfacesReloadTargetError(@TempDir Path dataDir) throws Exception {
+        InetAddress loopback = InetAddress.getByAddress(new byte[] {127, 0, 0, 1});
+        try (ServerSocket fakeVelocity = new ServerSocket(0, 8, loopback)) {
+            int cliOverridePort = fakeVelocity.getLocalPort();
+            int bridgePort;
+            try (ServerSocket portProbe = new ServerSocket(0, 1, loopback)) {
+                bridgePort = portProbe.getLocalPort();
+            }
+
+            Files.writeString(dataDir.resolve("config.toml"), """
+                order = ["minehut", "minekeep", "mojang"]
+
+                [direct-bridge]
+                enabled = true
+                bind = "127.0.0.1:%d"
+                """.formatted(bridgePort));
+
+            AtomicReference<Command> registered = new AtomicReference<>();
+            // velocity.toml reports 25577, while Velocity actually binds cliOverridePort via --port.
+            ProxyServer proxy = stubProxy(
+                true,
+                new InetSocketAddress(InetAddress.getByName("0.0.0.0"), 25577),
+                registered
+            );
+            MineLinkPlugin plugin = new MineLinkPlugin(
+                proxy,
+                LoggerFactory.getLogger(MineLinkPluginAndCommandTest.class),
+                dataDir
+            );
+
+            try {
+                plugin.onProxyInitialize(new ProxyInitializeEvent());
+                assertFalse(plugin.isDirectBridgeActive(), "Auto-target bridge should wait for ListenerBoundEvent");
+
+                // Non-Minecraft listeners (GS4 query) must be ignored.
+                plugin.onListenerBound(new ListenerBoundEvent(
+                    new InetSocketAddress(InetAddress.getByName("0.0.0.0"), 19132),
+                    ListenerType.QUERY
+                ));
+                assertFalse(plugin.isDirectBridgeActive());
+
+                plugin.onListenerBound(new ListenerBoundEvent(
+                    new InetSocketAddress(InetAddress.getByName("0.0.0.0"), cliOverridePort),
+                    ListenerType.MINECRAFT
+                ));
+                assertTrue(plugin.isDirectBridgeActive());
+                assertEquals(cliOverridePort, plugin.directBridgeTargetAddress().getPort());
+                assertEquals("127.0.0.1", plugin.directBridgeTargetAddress().getAddress().getHostAddress());
+
+                // Reload without changing direct-bridge keeps using the ListenerBoundEvent port.
+                SimpleCommand cmd = (SimpleCommand) registered.get();
+                List<String> reloadOk = new ArrayList<>();
+                cmd.execute(invocation(stubSource(true, reloadOk), "reload"));
+                assertTrue(reloadOk.stream().anyMatch(s -> s.contains("Config reloaded.")));
+                assertEquals(cliOverridePort, plugin.directBridgeTargetAddress().getPort());
+
+                // Reload with an unresolved target keeps the existing bridge active and surfaces the error in status.
+                Files.writeString(dataDir.resolve("config.toml"), """
+                    order = ["minehut", "minekeep", "mojang"]
+
+                    [direct-bridge]
+                    enabled = true
+                    bind = "127.0.0.1:%d"
+                    target = "unresolved.invalid.:25577"
+                    """.formatted(bridgePort));
+                List<String> reloadBadTarget = new ArrayList<>();
+                cmd.execute(invocation(stubSource(true, reloadBadTarget), "reload"));
+                assertTrue(reloadBadTarget.stream().anyMatch(s -> s.contains("unresolved.invalid.")));
+                assertTrue(plugin.isDirectBridgeActive());
+                assertEquals(cliOverridePort, plugin.directBridgeTargetAddress().getPort());
+
+                List<String> statusOut = new ArrayList<>();
+                cmd.execute(invocation(stubSource(true, statusOut), "status"));
+                assertTrue(statusOut.stream().anyMatch(s -> s.contains("Direct bridge:") && s.contains("127.0.0.1:" + bridgePort)));
+                assertTrue(statusOut.stream().anyMatch(s -> s.contains("Direct bridge error:") && s.contains("unresolved.invalid.")));
+
+                // Reload with an unresolved bind also keeps the existing bridge active rather than tearing it down first.
+                Files.writeString(dataDir.resolve("config.toml"), """
+                    order = ["minehut", "minekeep", "mojang"]
+
+                    [direct-bridge]
+                    enabled = true
+                    bind = "unresolved.invalid.:%d"
+                    """.formatted(bridgePort));
+                List<String> reloadBadBind = new ArrayList<>();
+                cmd.execute(invocation(stubSource(true, reloadBadBind), "reload"));
+                assertTrue(reloadBadBind.stream().anyMatch(s -> s.contains("unresolved.invalid.")));
+                assertTrue(plugin.isDirectBridgeActive());
+                assertEquals(bridgePort, plugin.directBridgeBoundAddress().getPort());
+                assertEquals(cliOverridePort, plugin.directBridgeTargetAddress().getPort());
+            } finally {
+                plugin.onProxyShutdown(new ProxyShutdownEvent());
+            }
+        }
+    }
+
+    @Test
+    void startsExplicitTargetBridgeOnInitializeAndIgnoresSubsequentListenerBound(@TempDir Path dataDir) throws Exception {
+        InetAddress loopback = InetAddress.getByAddress(new byte[] {127, 0, 0, 1});
+        try (ServerSocket fakeVelocity = new ServerSocket(0, 8, loopback)) {
+            int explicitPort = fakeVelocity.getLocalPort();
+            int bridgePort;
+            try (ServerSocket portProbe = new ServerSocket(0, 1, loopback)) {
+                bridgePort = portProbe.getLocalPort();
+            }
+
+            Files.writeString(dataDir.resolve("config.toml"), """
+                order = ["minehut", "minekeep", "mojang"]
+
+                [direct-bridge]
+                enabled = true
+                bind = "127.0.0.1:%d"
+                target = "127.0.0.1:%d"
+                """.formatted(bridgePort, explicitPort));
+
+            AtomicReference<Command> registered = new AtomicReference<>();
+            ProxyServer proxy = stubProxy(
+                true,
+                new InetSocketAddress(InetAddress.getByName("0.0.0.0"), 25577),
+                registered
+            );
+            MineLinkPlugin plugin = new MineLinkPlugin(
+                proxy,
+                LoggerFactory.getLogger(MineLinkPluginAndCommandTest.class),
+                dataDir
+            );
+
+            try {
+                plugin.onProxyInitialize(new ProxyInitializeEvent());
+                assertTrue(plugin.isDirectBridgeActive());
+                assertEquals(explicitPort, plugin.directBridgeTargetAddress().getPort());
+
+                // ListenerBoundEvent with a different port must not disturb an explicit target bridge.
+                plugin.onListenerBound(new ListenerBoundEvent(
+                    new InetSocketAddress(InetAddress.getByName("0.0.0.0"), 25599),
+                    ListenerType.MINECRAFT
+                ));
+                assertTrue(plugin.isDirectBridgeActive());
+                assertEquals(explicitPort, plugin.directBridgeTargetAddress().getPort());
             } finally {
                 plugin.onProxyShutdown(new ProxyShutdownEvent());
             }

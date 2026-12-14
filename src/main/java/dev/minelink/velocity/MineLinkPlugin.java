@@ -4,9 +4,11 @@ import com.google.inject.Inject;
 import com.velocitypowered.api.command.CommandManager;
 import com.velocitypowered.api.command.CommandMeta;
 import com.velocitypowered.api.event.Subscribe;
+import com.velocitypowered.api.event.proxy.ListenerBoundEvent;
 import com.velocitypowered.api.event.proxy.ProxyInitializeEvent;
 import com.velocitypowered.api.event.proxy.ProxyReloadEvent;
 import com.velocitypowered.api.event.proxy.ProxyShutdownEvent;
+import com.velocitypowered.api.network.ListenerType;
 import com.velocitypowered.api.plugin.Plugin;
 import com.velocitypowered.api.plugin.annotation.DataDirectory;
 import com.velocitypowered.api.proxy.ProxyServer;
@@ -59,6 +61,7 @@ public final class MineLinkPlugin {
     private volatile LocalSessionServer sessionServer;
     private volatile DirectProxyBridge directBridge;
     private volatile DirectBridgeConfig activeBridgeConfig;
+    private volatile InetSocketAddress boundMinecraftAddress;
     private volatile String directBridgeError;
     private volatile Status status = Status.NOT_STARTED;
 
@@ -121,8 +124,23 @@ public final class MineLinkPlugin {
             String.join(" -> ", config.order())
         );
 
-        if (config.directBridge().enabled()) {
+        if (config.directBridge().enabled()
+            && (config.directBridge().hasExplicitTarget() || boundMinecraftAddress != null)) {
             reconcileDirectBridge(config.directBridge());
+        }
+    }
+
+    @Subscribe
+    public void onListenerBound(ListenerBoundEvent event) {
+        if (event.getListenerType() != ListenerType.MINECRAFT) {
+            return;
+        }
+        boundMinecraftAddress = event.getAddress();
+        if (status == Status.ACTIVE) {
+            DirectBridgeConfig bridgeCfg = configRef.get().directBridge();
+            if (bridgeCfg.enabled() && !bridgeCfg.hasExplicitTarget()) {
+                reconcileDirectBridge(bridgeCfg);
+            }
         }
     }
 
@@ -207,6 +225,9 @@ public final class MineLinkPlugin {
 
     private String reconcileDirectBridge(DirectBridgeConfig nextConfig) {
         synchronized (bridgeLock) {
+            if (status != Status.ACTIVE) {
+                return null;
+            }
             if (!nextConfig.enabled()) {
                 directBridgeError = null;
                 if (directBridge != null) {
@@ -218,13 +239,15 @@ public final class MineLinkPlugin {
                 return null;
             }
 
+            InetSocketAddress bind;
             InetSocketAddress target;
             try {
+                bind = resolveBridgeBind(nextConfig);
                 target = resolveBridgeTarget(nextConfig);
             } catch (IOException | IllegalStateException e) {
                 String msg = errorMessage(e);
                 directBridgeError = msg;
-                logger.error("Failed to resolve direct bridge target: {}", msg);
+                logger.error("Failed to resolve direct bridge address: {}", msg);
                 return msg;
             }
 
@@ -242,7 +265,7 @@ public final class MineLinkPlugin {
             }
 
             try {
-                DirectProxyBridge started = new DirectProxyBridge(nextConfig.bindSocketAddress(), target, logger);
+                DirectProxyBridge started = new DirectProxyBridge(bind, target, logger);
                 started.start();
                 directBridge = started;
                 activeBridgeConfig = nextConfig;
@@ -267,14 +290,35 @@ public final class MineLinkPlugin {
         }
     }
 
+    private static InetSocketAddress resolveBridgeBind(DirectBridgeConfig cfg) {
+        InetSocketAddress bind = cfg.bindSocketAddress();
+        if (bind.isUnresolved()) {
+            throw new IllegalStateException(
+                "Could not resolve direct-bridge.bind host: " + cfg.bindHost()
+            );
+        }
+        return bind;
+    }
+
     private InetSocketAddress resolveBridgeTarget(DirectBridgeConfig cfg) throws IOException {
         if (cfg.hasExplicitTarget()) {
-            return cfg.explicitTargetAddress();
+            InetSocketAddress explicit = cfg.explicitTargetAddress();
+            if (explicit.isUnresolved()) {
+                throw new IllegalStateException(
+                    "Could not resolve direct-bridge.target host: " + cfg.targetHost()
+                );
+            }
+            return explicit;
         }
-        InetSocketAddress bound = proxy.getBoundAddress();
+        InetSocketAddress bound = boundMinecraftAddress != null ? boundMinecraftAddress : proxy.getBoundAddress();
         if (bound == null || bound.getPort() <= 0) {
             throw new IllegalStateException(
                 "Velocity bound address is unavailable; set direct-bridge.target in config.toml"
+            );
+        }
+        if (bound.isUnresolved()) {
+            throw new IllegalStateException(
+                "Velocity bound address is unresolved: " + bound.getHostString()
             );
         }
         InetAddress addr = bound.getAddress();
@@ -307,6 +351,7 @@ public final class MineLinkPlugin {
             DirectProxyBridge bridge = this.directBridge;
             this.directBridge = null;
             this.activeBridgeConfig = null;
+            this.boundMinecraftAddress = null;
             this.directBridgeError = null;
             if (bridge != null) {
                 bridge.close();
