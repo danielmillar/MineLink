@@ -8,11 +8,16 @@ public record DirectBridgeConfig(
     String bindHost,
     int bindPort,
     String targetHost,
-    int targetPort
+    int targetPort,
+    int maxConnections,
+    int maxConnectionsPerIp
 ) {
 
     public static final String DEFAULT_BIND_HOST = "0.0.0.0";
     public static final int DEFAULT_BIND_PORT = 25566;
+    public static final int DEFAULT_MAX_CONNECTIONS = 1024;
+    public static final int DEFAULT_MAX_CONNECTIONS_PER_IP = 16;
+    public static final int MAX_CONNECTION_LIMIT = 65_535;
 
     public DirectBridgeConfig {
         Objects.requireNonNull(bindHost, "bindHost");
@@ -34,10 +39,58 @@ public record DirectBridgeConfig(
         } else if (targetPort != 0) {
             throw new IllegalArgumentException("direct-bridge.target port must be 0 when targetHost is null");
         }
+        if (maxConnections < 0 || maxConnections > MAX_CONNECTION_LIMIT) {
+            throw new IllegalArgumentException(
+                "direct-bridge.max-connections must be between 0 and " + MAX_CONNECTION_LIMIT + ", got " + maxConnections
+            );
+        }
+        if (maxConnectionsPerIp < 0 || maxConnectionsPerIp > MAX_CONNECTION_LIMIT) {
+            throw new IllegalArgumentException(
+                "direct-bridge.max-connections-per-ip must be between 0 and " + MAX_CONNECTION_LIMIT
+                    + ", got " + maxConnectionsPerIp
+            );
+        }
+    }
+
+    public DirectBridgeConfig(
+        boolean enabled,
+        String bindHost,
+        int bindPort,
+        String targetHost,
+        int targetPort
+    ) {
+        this(
+            enabled,
+            bindHost,
+            bindPort,
+            targetHost,
+            targetPort,
+            DEFAULT_MAX_CONNECTIONS,
+            DEFAULT_MAX_CONNECTIONS_PER_IP
+        );
     }
 
     public static DirectBridgeConfig disabled() {
-        return new DirectBridgeConfig(false, DEFAULT_BIND_HOST, DEFAULT_BIND_PORT, null, 0);
+        return new DirectBridgeConfig(
+            false,
+            DEFAULT_BIND_HOST,
+            DEFAULT_BIND_PORT,
+            null,
+            0,
+            DEFAULT_MAX_CONNECTIONS,
+            DEFAULT_MAX_CONNECTIONS_PER_IP
+        );
+    }
+
+    public boolean sameEndpoints(DirectBridgeConfig other) {
+        if (other == null) {
+            return false;
+        }
+        return enabled == other.enabled
+            && bindPort == other.bindPort
+            && targetPort == other.targetPort
+            && Objects.equals(bindHost, other.bindHost)
+            && Objects.equals(targetHost, other.targetHost);
     }
 
     public boolean hasExplicitTarget() {

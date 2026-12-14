@@ -816,6 +816,181 @@ class MineLinkPluginAndCommandTest {
         }
     }
 
+    @Test
+    void reloadsDirectBridgeLimitsLiveWithoutDroppingConnectionsAndReportsInStatus(@TempDir Path dataDir) throws Exception {
+        InetAddress loopback = InetAddress.getByAddress(new byte[] {127, 0, 0, 1});
+        try (ServerSocket fakeVelocity = new ServerSocket(0, 8, loopback)) {
+            int velocityPort = fakeVelocity.getLocalPort();
+            int bridgePort;
+            try (ServerSocket portProbe = new ServerSocket(0, 1, loopback)) {
+                bridgePort = portProbe.getLocalPort();
+            }
+
+            Files.writeString(dataDir.resolve("config.toml"), """
+                order = ["minehut", "minekeep", "mojang"]
+
+                [direct-bridge]
+                enabled = true
+                bind = "127.0.0.1:%d"
+                target = "127.0.0.1:%d"
+                max-connections = 2
+                max-connections-per-ip = 2
+                """.formatted(bridgePort, velocityPort));
+
+            AtomicReference<Command> registered = new AtomicReference<>();
+            MineLinkPlugin plugin = new MineLinkPlugin(
+                stubProxy(true, registered),
+                LoggerFactory.getLogger(MineLinkPluginAndCommandTest.class),
+                dataDir
+            );
+
+            try {
+                plugin.onProxyInitialize(new ProxyInitializeEvent());
+                assertTrue(plugin.isDirectBridgeActive());
+                SimpleCommand cmd = (SimpleCommand) registered.get();
+
+                try (Socket client1 = new Socket(loopback, bridgePort);
+                     Socket backend1 = fakeVelocity.accept()) {
+                    client1.setSoTimeout(3_000);
+                    backend1.setSoTimeout(3_000);
+                    DataInputStream backendIn = new DataInputStream(backend1.getInputStream());
+                    backendIn.readFully(new byte[28]);
+
+                    // Update limits only; bind and target are unchanged so bridge must NOT restart.
+                    Files.writeString(dataDir.resolve("config.toml"), """
+                        order = ["minehut", "minekeep", "mojang"]
+
+                        [direct-bridge]
+                        enabled = true
+                        bind = "127.0.0.1:%d"
+                        target = "127.0.0.1:%d"
+                        max-connections = 5
+                        max-connections-per-ip = 1
+                        """.formatted(bridgePort, velocityPort));
+                    List<String> reloadOut = new ArrayList<>();
+                    cmd.execute(invocation(stubSource(true, reloadOut), "reload"));
+                    assertTrue(reloadOut.stream().anyMatch(s -> s.contains("Config reloaded.")));
+
+                    // Existing connection still passes bytes cleanly after reload.
+                    client1.getOutputStream().write("still-alive".getBytes(StandardCharsets.UTF_8));
+                    client1.getOutputStream().flush();
+                    byte[] ping = new byte["still-alive".length()];
+                    backendIn.readFully(ping);
+                    assertEquals("still-alive", new String(ping, StandardCharsets.UTF_8));
+
+                    // 2nd connection from 127.0.0.1 is now rejected by the newly lowered per-IP cap of 1.
+                    try (Socket client2 = new Socket(loopback, bridgePort)) {
+                        client2.setSoTimeout(3_000);
+                        assertEquals(-1, client2.getInputStream().read());
+                    }
+                    long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(3);
+                    while (plugin.directBridgeRejectedConnections() < 1L && System.nanoTime() < deadline) {
+                        Thread.sleep(10);
+                    }
+                    assertEquals(1L, plugin.directBridgeRejectedConnections());
+
+                    List<String> statusOut = new ArrayList<>();
+                    cmd.execute(invocation(stubSource(true, statusOut), "status"));
+                    assertTrue(
+                        statusOut.stream().anyMatch(s ->
+                            s.contains("Direct bridge:")
+                                && s.contains("1/5 active")
+                                && s.contains("1/IP")
+                                && s.contains("1 rejected")),
+                        "Unexpected status output: " + statusOut
+                    );
+                }
+            } finally {
+                plugin.onProxyShutdown(new ProxyShutdownEvent());
+            }
+        }
+    }
+
+    @Test
+    void statusDisplaysDemotedUpstreamsAndStripIpWithoutLeakingSecretPath(@TempDir Path dataDir) throws Exception {
+        InetAddress loopback = InetAddress.getByAddress(new byte[] {127, 0, 0, 1});
+        HttpServer mockUpstreams = HttpServer.create(new InetSocketAddress(loopback, 0), 0);
+        mockUpstreams.createContext("/minehut", exchange -> {
+            exchange.sendResponseHeaders(502, -1);
+            exchange.close();
+        });
+        mockUpstreams.createContext("/minekeep", exchange -> {
+            exchange.sendResponseHeaders(204, -1);
+            exchange.close();
+        });
+        mockUpstreams.start();
+
+        String base = "http://127.0.0.1:" + mockUpstreams.getAddress().getPort();
+        Files.writeString(dataDir.resolve("config.toml"), """
+            order = ["minehut", "minekeep"]
+            strip-ip-upstreams = ["minekeep"]
+            demote-after-failures = 2
+            demote-cooldown-ms = 30000
+
+            [upstreams]
+            minehut = "%s/minehut"
+            minekeep = "%s/minekeep"
+            """.formatted(base, base));
+
+        AtomicReference<Command> registered = new AtomicReference<>();
+        MineLinkPlugin plugin = new MineLinkPlugin(
+            stubProxy(true, registered),
+            LoggerFactory.getLogger(MineLinkPluginAndCommandTest.class),
+            dataDir
+        );
+
+        try {
+            plugin.onProxyInitialize(new ProxyInitializeEvent());
+            assertEquals(MineLinkPlugin.Status.ACTIVE, plugin.status());
+
+            String sessionUrl = System.getProperty(MineLinkPlugin.SESSION_SERVER_PROPERTY);
+            String secretSegment = URI.create(sessionUrl).getRawPath().split("/")[1];
+            HttpClient client = HttpClient.newHttpClient();
+            for (int i = 0; i < 2; i++) {
+                HttpResponse<byte[]> res = client.send(
+                    HttpRequest.newBuilder(URI.create(sessionUrl + "?username=Notch&serverId=s" + i)).GET().build(),
+                    HttpResponse.BodyHandlers.ofByteArray()
+                );
+                assertEquals(503, res.statusCode());
+            }
+
+            assertEquals(1, plugin.demotedUpstreams().size());
+            assertEquals("minehut", plugin.demotedUpstreams().get(0).id());
+
+            SimpleCommand cmd = (SimpleCommand) registered.get();
+            List<String> statusOut = new ArrayList<>();
+            cmd.execute(invocation(stubSource(true, statusOut), "status"));
+            assertTrue(statusOut.stream().anyMatch(s -> s.contains("Strip IP: minekeep")), "statusOut=" + statusOut);
+            assertTrue(
+                statusOut.stream().anyMatch(s -> s.contains("Demoted: minehut (") && s.contains("s left)")),
+                "statusOut=" + statusOut
+            );
+            assertTrue(
+                statusOut.stream().noneMatch(s -> s.contains(secretSegment)),
+                "Status output must never leak secret token"
+            );
+
+            // Disabling demotion on reload clears demoted state immediately.
+            Files.writeString(dataDir.resolve("config.toml"), """
+                order = ["minehut", "minekeep"]
+                demote-after-failures = 0
+
+                [upstreams]
+                minehut = "%s/minehut"
+                minekeep = "%s/minekeep"
+                """.formatted(base, base));
+            cmd.execute(invocation(stubSource(true, new ArrayList<>()), "reload"));
+            assertTrue(plugin.demotedUpstreams().isEmpty());
+
+            List<String> afterDisableOut = new ArrayList<>();
+            cmd.execute(invocation(stubSource(true, afterDisableOut), "status"));
+            assertTrue(afterDisableOut.stream().noneMatch(s -> s.contains("Demoted:")), "afterDisableOut=" + afterDisableOut);
+        } finally {
+            plugin.onProxyShutdown(new ProxyShutdownEvent());
+            mockUpstreams.stop(0);
+        }
+    }
+
     private static SimpleCommand.Invocation invocation(CommandSource source, String... args) {
         return new SimpleCommand.Invocation() {
             @Override

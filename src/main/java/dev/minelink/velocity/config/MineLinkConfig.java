@@ -22,21 +22,29 @@ import java.util.regex.Pattern;
 public record MineLinkConfig(
     Map<String, Upstream> upstreams,
     List<String> order,
+    Set<String> stripIpUpstreams,
     int upstreamTimeoutMs,
     int staggerMs,
     int deadlineMs,
+    int demoteAfterFailures,
+    int demoteCooldownMs,
     DirectBridgeConfig directBridge,
     boolean debug
 ) {
 
+    public static final int DEFAULT_DEMOTE_AFTER_FAILURES = 3;
+    public static final int DEFAULT_DEMOTE_COOLDOWN_MS = 30_000;
     public static final Map<String, Upstream> BUILTIN_UPSTREAMS;
     private static final Pattern UPSTREAM_ID = Pattern.compile("^[a-z0-9-]{1,32}$");
     private static final List<String> DEFAULT_ORDER = List.of("minehut", "minekeep");
     private static final Set<String> KNOWN_KEYS = Set.of(
         "order",
+        "strip-ip-upstreams",
         "upstream-timeout-ms",
         "stagger-ms",
         "deadline-ms",
+        "demote-after-failures",
+        "demote-cooldown-ms",
         "debug",
         "upstreams",
         "direct-bridge"
@@ -44,7 +52,9 @@ public record MineLinkConfig(
     private static final Set<String> KNOWN_BRIDGE_KEYS = Set.of(
         "enabled",
         "bind",
-        "target"
+        "target",
+        "max-connections",
+        "max-connections-per-ip"
     );
 
     static {
@@ -67,6 +77,9 @@ public record MineLinkConfig(
     public MineLinkConfig {
         upstreams = Collections.unmodifiableMap(new LinkedHashMap<>(upstreams));
         order = List.copyOf(order);
+        stripIpUpstreams = stripIpUpstreams == null || stripIpUpstreams.isEmpty()
+            ? Set.of()
+            : Collections.unmodifiableSet(new LinkedHashSet<>(stripIpUpstreams));
         directBridge = directBridge != null ? directBridge : DirectBridgeConfig.disabled();
     }
 
@@ -77,7 +90,18 @@ public record MineLinkConfig(
         int staggerMs,
         int deadlineMs
     ) {
-        this(upstreams, order, upstreamTimeoutMs, staggerMs, deadlineMs, DirectBridgeConfig.disabled(), false);
+        this(
+            upstreams,
+            order,
+            Set.of(),
+            upstreamTimeoutMs,
+            staggerMs,
+            deadlineMs,
+            DEFAULT_DEMOTE_AFTER_FAILURES,
+            DEFAULT_DEMOTE_COOLDOWN_MS,
+            DirectBridgeConfig.disabled(),
+            false
+        );
     }
 
     public MineLinkConfig(
@@ -88,11 +112,81 @@ public record MineLinkConfig(
         int deadlineMs,
         DirectBridgeConfig directBridge
     ) {
-        this(upstreams, order, upstreamTimeoutMs, staggerMs, deadlineMs, directBridge, false);
+        this(
+            upstreams,
+            order,
+            Set.of(),
+            upstreamTimeoutMs,
+            staggerMs,
+            deadlineMs,
+            DEFAULT_DEMOTE_AFTER_FAILURES,
+            DEFAULT_DEMOTE_COOLDOWN_MS,
+            directBridge,
+            false
+        );
+    }
+
+    public MineLinkConfig(
+        Map<String, Upstream> upstreams,
+        List<String> order,
+        int upstreamTimeoutMs,
+        int staggerMs,
+        int deadlineMs,
+        DirectBridgeConfig directBridge,
+        boolean debug
+    ) {
+        this(
+            upstreams,
+            order,
+            Set.of(),
+            upstreamTimeoutMs,
+            staggerMs,
+            deadlineMs,
+            DEFAULT_DEMOTE_AFTER_FAILURES,
+            DEFAULT_DEMOTE_COOLDOWN_MS,
+            directBridge,
+            debug
+        );
+    }
+
+    public MineLinkConfig(
+        Map<String, Upstream> upstreams,
+        List<String> order,
+        Set<String> stripIpUpstreams,
+        int upstreamTimeoutMs,
+        int staggerMs,
+        int deadlineMs,
+        int demoteAfterFailures,
+        int demoteCooldownMs,
+        DirectBridgeConfig directBridge
+    ) {
+        this(
+            upstreams,
+            order,
+            stripIpUpstreams,
+            upstreamTimeoutMs,
+            staggerMs,
+            deadlineMs,
+            demoteAfterFailures,
+            demoteCooldownMs,
+            directBridge,
+            false
+        );
     }
 
     public static MineLinkConfig defaults() {
-        return new MineLinkConfig(BUILTIN_UPSTREAMS, DEFAULT_ORDER, 3500, 250, 4500, DirectBridgeConfig.disabled(), false);
+        return new MineLinkConfig(
+            BUILTIN_UPSTREAMS,
+            DEFAULT_ORDER,
+            Set.of(),
+            3500,
+            250,
+            4500,
+            DEFAULT_DEMOTE_AFTER_FAILURES,
+            DEFAULT_DEMOTE_COOLDOWN_MS,
+            DirectBridgeConfig.disabled(),
+            false
+        );
     }
 
     public List<Upstream> orderedUpstreams() {
@@ -217,9 +311,13 @@ public record MineLinkConfig(
             throw new IllegalArgumentException("order must contain at least one upstream");
         }
 
+        Set<String> stripIpUpstreams = parseUpstreamIdSet(toml, "strip-ip-upstreams", upstreams);
+
         int upstreamTimeoutMs = getInt(toml, "upstream-timeout-ms", 3500, 100, 20_000);
         int staggerMs = getInt(toml, "stagger-ms", 250, 0, 20_000);
         int deadlineMs = getInt(toml, "deadline-ms", 4500, 100, 20_000);
+        int demoteAfterFailures = getInt(toml, "demote-after-failures", DEFAULT_DEMOTE_AFTER_FAILURES, 0, 100);
+        int demoteCooldownMs = getInt(toml, "demote-cooldown-ms", DEFAULT_DEMOTE_COOLDOWN_MS, 1_000, 300_000);
         boolean debug = getBoolean(toml, "debug", false);
 
         if (deadlineMs < upstreamTimeoutMs) {
@@ -236,7 +334,47 @@ public record MineLinkConfig(
             );
         }
 
-        return new MineLinkConfig(upstreams, order, upstreamTimeoutMs, staggerMs, deadlineMs, directBridge, debug);
+        return new MineLinkConfig(
+            upstreams,
+            order,
+            stripIpUpstreams,
+            upstreamTimeoutMs,
+            staggerMs,
+            deadlineMs,
+            demoteAfterFailures,
+            demoteCooldownMs,
+            directBridge,
+            debug
+        );
+    }
+
+    private static Set<String> parseUpstreamIdSet(Toml toml, String key, Map<String, Upstream> upstreams) {
+        List<Object> rawList;
+        try {
+            rawList = toml.getList(key);
+        } catch (ClassCastException e) {
+            throw new IllegalArgumentException(key + " must be a list of upstream ID strings", e);
+        }
+        if (rawList == null) {
+            return Set.of();
+        }
+        Set<String> ids = new LinkedHashSet<>();
+        for (Object item : rawList) {
+            if (!(item instanceof String s)) {
+                throw new IllegalArgumentException(key + " must be a list of upstream ID strings");
+            }
+            String id = s.trim();
+            if (id.isEmpty()) {
+                continue;
+            }
+            if (!upstreams.containsKey(id)) {
+                throw new IllegalArgumentException(
+                    key + ": unknown upstream '" + id + "'. Known upstreams: " + String.join(", ", upstreams.keySet())
+                );
+            }
+            ids.add(id);
+        }
+        return ids.isEmpty() ? Set.of() : Collections.unmodifiableSet(ids);
     }
 
     private static DirectBridgeConfig parseDirectBridge(Toml toml, Consumer<String> warn) {
@@ -294,7 +432,32 @@ public record MineLinkConfig(
             }
         }
 
-        return new DirectBridgeConfig(enabled, bind.host(), bind.port(), targetHost, targetPort);
+        int maxConnections = getInt(
+            bridgeTable,
+            "max-connections",
+            "direct-bridge.max-connections",
+            DirectBridgeConfig.DEFAULT_MAX_CONNECTIONS,
+            0,
+            DirectBridgeConfig.MAX_CONNECTION_LIMIT
+        );
+        int maxConnectionsPerIp = getInt(
+            bridgeTable,
+            "max-connections-per-ip",
+            "direct-bridge.max-connections-per-ip",
+            DirectBridgeConfig.DEFAULT_MAX_CONNECTIONS_PER_IP,
+            0,
+            DirectBridgeConfig.MAX_CONNECTION_LIMIT
+        );
+
+        return new DirectBridgeConfig(
+            enabled,
+            bind.host(),
+            bind.port(),
+            targetHost,
+            targetPort,
+            maxConnections,
+            maxConnectionsPerIp
+        );
     }
 
     private static String getString(Toml table, String key, String displayName) {
@@ -407,6 +570,10 @@ public record MineLinkConfig(
     }
 
     private static int getInt(Toml toml, String key, int def, int min, int max) {
+        return getInt(toml, key, key, def, min, max);
+    }
+
+    private static int getInt(Toml toml, String key, String displayName, int def, int min, int max) {
         if (!toml.contains(key)) {
             return def;
         }
@@ -414,11 +581,11 @@ public record MineLinkConfig(
         try {
             raw = toml.getLong(key);
         } catch (ClassCastException e) {
-            throw new IllegalArgumentException(key + " must be an integer between " + min + " and " + max, e);
+            throw new IllegalArgumentException(displayName + " must be an integer between " + min + " and " + max, e);
         }
         if (raw == null || raw < min || raw > max) {
             throw new IllegalArgumentException(
-                key + " must be an integer between " + min + " and " + max + ", got " + raw
+                displayName + " must be an integer between " + min + " and " + max + ", got " + raw
             );
         }
         return raw.intValue();

@@ -2,17 +2,21 @@ package dev.minelink.velocity.relay;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
 import dev.minelink.velocity.BuildConstants;
 import dev.minelink.velocity.api.UpstreamSnapshot;
+import dev.minelink.velocity.config.DirectBridgeConfig;
 import dev.minelink.velocity.config.MineLinkConfig;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.lang.reflect.Proxy;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.ServerSocket;
@@ -20,6 +24,7 @@ import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
@@ -28,10 +33,12 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.slf4j.Logger;
 
 class HasJoinedRelayTest {
 
@@ -46,6 +53,7 @@ class HasJoinedRelayTest {
     private String baseUrl;
     private Map<String, MockHandler> handlers;
     private Map<String, List<String>> hits;
+    private List<String> arrivalOrder;
     private byte[] profileBytes;
 
     @BeforeEach
@@ -58,6 +66,7 @@ class HasJoinedRelayTest {
 
         handlers = new ConcurrentHashMap<>();
         hits = new ConcurrentHashMap<>();
+        arrivalOrder = new CopyOnWriteArrayList<>();
 
         mockExecutor = Executors.newCachedThreadPool(r -> {
             Thread t = new Thread(r, "mock-upstream");
@@ -73,6 +82,7 @@ class HasJoinedRelayTest {
             String path = exchange.getRequestURI().getRawPath();
             String[] parts = path.split("/");
             String id = parts.length > 1 ? parts[1] : "";
+            arrivalOrder.add(id);
             hits.computeIfAbsent(id, k -> new CopyOnWriteArrayList<>())
                 .add(exchange.getRequestURI().getRawQuery());
             MockHandler h = handlers.get(id);
@@ -522,5 +532,325 @@ class HasJoinedRelayTest {
             assertEquals(0L, snap.totalAttempts(), "Metrics polluted for " + u.id());
             assertEquals(0L, snap.sampleCount(), "Latency polluted for " + u.id());
         }
+    }
+
+    @Test
+    void stripIpParamHandlesAllPositionsDuplicatesBareAndEncoding() {
+        assertEquals("username=Notch&serverId=abc", HasJoinedRelay.stripIpParam("ip=1.2.3.4&username=Notch&serverId=abc"));
+        assertEquals("username=Notch&serverId=abc", HasJoinedRelay.stripIpParam("username=Notch&ip=1.2.3.4&serverId=abc"));
+        assertEquals("username=Notch&serverId=abc", HasJoinedRelay.stripIpParam("username=Notch&serverId=abc&ip=1.2.3.4"));
+        assertEquals(
+            "username=Notch&serverId=abc",
+            HasJoinedRelay.stripIpParam("ip=1.1.1.1&username=Notch&ip=2.2.2.2&serverId=abc&ip=3.3.3.3")
+        );
+        assertEquals("username=Notch&serverId=abc", HasJoinedRelay.stripIpParam("username=Notch&ip&serverId=abc"));
+        assertEquals("username=Notch&serverId=abc", HasJoinedRelay.stripIpParam("username=Notch&serverId=abc&ip="));
+        assertEquals("username=Notch&serverId=abc", HasJoinedRelay.stripIpParam("username=Notch&%69p=1.2.3.4&serverId=abc"));
+        assertEquals("", HasJoinedRelay.stripIpParam("ip=1.2.3.4"));
+
+        String unchanged = "username=Steve%5F1&serverId=-1a%2Bb&ipAddress=1.2.3.4&myip=2&IP=3";
+        assertEquals(unchanged, HasJoinedRelay.stripIpParam(unchanged));
+        assertFalse(HasJoinedRelay.hasIpParam(unchanged));
+
+        String encoded = "username=Steve%5F1&ip=2001%3Adb8%3A%3A1&serverId=-1a%2Bb&extra=hello%20world";
+        assertTrue(HasJoinedRelay.hasIpParam(encoded));
+        assertEquals("username=Steve%5F1&serverId=-1a%2Bb&extra=hello%20world", HasJoinedRelay.stripIpParam(encoded));
+    }
+
+    @Test
+    void stripsIpOnlyForConfiguredUpstreamsWhilePreservingVerbatimForOthers() throws Exception {
+        handlers.put("mojang", ex -> sendBytes(ex, 200, profileBytes));
+
+        MineLinkConfig cfg = new MineLinkConfig(
+            Map.of(
+                "minehut", upstream("minehut"),
+                "minekeep", upstream("minekeep"),
+                "mojang", upstream("mojang")
+            ),
+            List.of("minehut", "minekeep", "mojang"),
+            Set.of("minehut", "minekeep"),
+            1000,
+            250,
+            2000,
+            3,
+            30_000,
+            DirectBridgeConfig.disabled()
+        );
+
+        String rawQuery = "username=Steve%5F1&ip=203.0.113.9&serverId=-1a%2Bb";
+        HasJoinedRelay.Result result = relay.fanOut(cfg.orderedUpstreams(), rawQuery, cfg).get(5, TimeUnit.SECONDS);
+
+        HasJoinedRelay.Result.Match match = assertInstanceOf(HasJoinedRelay.Result.Match.class, result);
+        assertEquals("mojang", match.upstream());
+        assertEquals(List.of("username=Steve%5F1&serverId=-1a%2Bb"), hits.get("minehut"));
+        assertEquals(List.of("username=Steve%5F1&serverId=-1a%2Bb"), hits.get("minekeep"));
+        assertEquals(List.of(rawQuery), hits.get("mojang"));
+    }
+
+    @Test
+    void softDemotionMovesFailingUpstreamToBackPreserves503AndExpiresWithClock() throws Exception {
+        AtomicLong clockNanos = new AtomicLong(1_000_000_000L);
+        List<String> warnLogs = new CopyOnWriteArrayList<>();
+        List<String> infoLogs = new CopyOnWriteArrayList<>();
+        Logger capturingLogger = capturingLogger(warnLogs, infoLogs);
+
+        try (HasJoinedRelay trackedRelay = new HasJoinedRelay(capturingLogger, clockNanos::get)) {
+            MineLinkConfig cfg = new MineLinkConfig(
+                Map.of(
+                    "minehut", upstream("minehut"),
+                    "minekeep", upstream("minekeep"),
+                    "mojang", upstream("mojang")
+                ),
+                List.of("minehut", "minekeep", "mojang"),
+                Set.of(),
+                1000,
+                500,
+                3000,
+                3,
+                30_000,
+                DirectBridgeConfig.disabled()
+            );
+
+            handlers.put("minehut", ex -> {
+                ex.sendResponseHeaders(502, -1);
+                ex.close();
+            });
+            handlers.put("minekeep", ex -> sendBytes(ex, 200, profileBytes));
+
+            // Failures 1 & 2: below threshold, not demoted yet.
+            for (int i = 0; i < 2; i++) {
+                HasJoinedRelay.Result r = trackedRelay.fanOut(cfg.orderedUpstreams(), "username=Notch&serverId=f" + i, cfg)
+                    .get(5, TimeUnit.SECONDS);
+                assertEquals("minekeep", assertInstanceOf(HasJoinedRelay.Result.Match.class, r).upstream());
+                assertTrue(trackedRelay.demotedUpstreams(cfg).isEmpty());
+                assertTrue(warnLogs.isEmpty());
+            }
+
+            // Failure 3: reaches threshold -> demoted for 30s, WARN logged once.
+            HasJoinedRelay.Result third = trackedRelay.fanOut(cfg.orderedUpstreams(), "username=Notch&serverId=f2", cfg)
+                .get(5, TimeUnit.SECONDS);
+            assertEquals("minekeep", assertInstanceOf(HasJoinedRelay.Result.Match.class, third).upstream());
+            List<HasJoinedRelay.DemotedUpstream> demoted = trackedRelay.demotedUpstreams(cfg);
+            assertEquals(1, demoted.size());
+            assertEquals("minehut", demoted.get(0).id());
+            assertEquals(30_000L, demoted.get(0).remainingMs());
+            assertEquals(1, warnLogs.size());
+            assertTrue(warnLogs.get(0).contains("minehut"));
+
+            // Next login: healthy minekeep answers immediately; demoted minehut is NEVER queried.
+            hits.clear();
+            arrivalOrder.clear();
+            HasJoinedRelay.Result fast = trackedRelay.fanOut(cfg.orderedUpstreams(), "username=Notch&serverId=fast", cfg)
+                .get(5, TimeUnit.SECONDS);
+            assertEquals("minekeep", assertInstanceOf(HasJoinedRelay.Result.Match.class, fast).upstream());
+            assertEquals(List.of("minekeep"), arrivalOrder);
+            assertNull(hits.get("minehut"));
+
+            // Healthy relative order preserved: minekeep (204) -> mojang (200), minehut untouched.
+            handlers.remove("minekeep");
+            handlers.put("mojang", ex -> sendBytes(ex, 200, profileBytes));
+            hits.clear();
+            arrivalOrder.clear();
+            HasJoinedRelay.Result mojangMatch = trackedRelay.fanOut(cfg.orderedUpstreams(), "username=Notch&serverId=mj", cfg)
+                .get(5, TimeUnit.SECONDS);
+            assertEquals("mojang", assertInstanceOf(HasJoinedRelay.Result.Match.class, mojangMatch).upstream());
+            assertEquals(List.of("minekeep", "mojang"), arrivalOrder);
+            assertNull(hits.get("minehut"));
+
+            // Critical invariant: if all healthy upstreams return 204, demoted minehut IS still checked
+            // so 503 accuracy is preserved instead of falsely returning 204.
+            handlers.remove("mojang");
+            hits.clear();
+            arrivalOrder.clear();
+            clockNanos.addAndGet(TimeUnit.SECONDS.toNanos(10));
+            HasJoinedRelay.Result allHealthy204 = trackedRelay.fanOut(cfg.orderedUpstreams(), "username=Notch&serverId=err", cfg)
+                .get(5, TimeUnit.SECONDS);
+            HasJoinedRelay.Result.Error err = assertInstanceOf(HasJoinedRelay.Result.Error.class, allHealthy204);
+            assertTrue(err.summary().contains("minehut: status 502"), err.summary());
+            assertEquals(List.of("minekeep", "mojang", "minehut"), arrivalOrder);
+            assertEquals(1, warnLogs.size(), "Should not re-log WARN during active cooldown");
+            assertEquals(20_000L, trackedRelay.demotedUpstreams(cfg).get(0).remainingMs());
+
+            // Advance clock to cooldown expiry: minehut returns to primary priority automatically.
+            clockNanos.addAndGet(TimeUnit.SECONDS.toNanos(20));
+            assertTrue(trackedRelay.demotedUpstreams(cfg).isEmpty());
+            handlers.put("minehut", ex -> sendBytes(ex, 200, profileBytes));
+            arrivalOrder.clear();
+            HasJoinedRelay.Result recovered = trackedRelay.fanOut(cfg.orderedUpstreams(), "username=Notch&serverId=rec", cfg)
+                .get(5, TimeUnit.SECONDS);
+            assertEquals("minehut", assertInstanceOf(HasJoinedRelay.Result.Match.class, recovered).upstream());
+            assertEquals(List.of("minehut"), arrivalOrder);
+            assertEquals(1, infoLogs.size());
+            assertTrue(infoLogs.get(0).contains("minehut"));
+        }
+    }
+
+    @Test
+    void softDemotionRecoversImmediatelyOnClean204AndHonorsZeroDisable() throws Exception {
+        AtomicLong clockNanos = new AtomicLong(1_000_000_000L);
+        List<String> warnLogs = new CopyOnWriteArrayList<>();
+        List<String> infoLogs = new CopyOnWriteArrayList<>();
+
+        try (HasJoinedRelay trackedRelay = new HasJoinedRelay(capturingLogger(warnLogs, infoLogs), clockNanos::get)) {
+            MineLinkConfig cfg = new MineLinkConfig(
+                Map.of("minehut", upstream("minehut"), "minekeep", upstream("minekeep")),
+                List.of("minehut", "minekeep"),
+                Set.of(),
+                1000,
+                500,
+                3000,
+                2,
+                30_000,
+                DirectBridgeConfig.disabled()
+            );
+
+            handlers.put("minehut", ex -> sendBytes(ex, 200, "not-json".getBytes(StandardCharsets.UTF_8)));
+            handlers.put("minekeep", ex -> sendBytes(ex, 200, profileBytes));
+
+            trackedRelay.fanOut(cfg.orderedUpstreams(), "username=Notch&serverId=1", cfg).get(5, TimeUnit.SECONDS);
+            trackedRelay.fanOut(cfg.orderedUpstreams(), "username=Notch&serverId=2", cfg).get(5, TimeUnit.SECONDS);
+            assertEquals(1, trackedRelay.demotedUpstreams(cfg).size());
+
+            // During cooldown, both upstreams return 204 -> minehut recovers immediately on 204.
+            handlers.remove("minehut");
+            handlers.remove("minekeep");
+            arrivalOrder.clear();
+            HasJoinedRelay.Result noMatch = trackedRelay.fanOut(cfg.orderedUpstreams(), "username=Notch&serverId=3", cfg)
+                .get(5, TimeUnit.SECONDS);
+            assertInstanceOf(HasJoinedRelay.Result.NoMatch.class, noMatch);
+            assertEquals(List.of("minekeep", "minehut"), arrivalOrder);
+            assertTrue(trackedRelay.demotedUpstreams(cfg).isEmpty());
+            assertEquals(1, infoLogs.size());
+
+            // Next login queries minehut first again.
+            arrivalOrder.clear();
+            trackedRelay.fanOut(cfg.orderedUpstreams(), "username=Notch&serverId=4", cfg).get(5, TimeUnit.SECONDS);
+            assertEquals(List.of("minehut", "minekeep"), arrivalOrder);
+
+            // Re-demote minehut, then verify immediate recovery on clean 200 during cooldown.
+            handlers.put("minehut", ex -> {
+                ex.sendResponseHeaders(500, -1);
+                ex.close();
+            });
+            trackedRelay.fanOut(cfg.orderedUpstreams(), "username=Notch&serverId=5a", cfg).get(5, TimeUnit.SECONDS);
+            trackedRelay.fanOut(cfg.orderedUpstreams(), "username=Notch&serverId=5b", cfg).get(5, TimeUnit.SECONDS);
+            assertEquals(1, trackedRelay.demotedUpstreams(cfg).size());
+
+            handlers.put("minehut", ex -> sendBytes(ex, 200, profileBytes));
+            arrivalOrder.clear();
+            HasJoinedRelay.Result matchDuringCooldown = trackedRelay.fanOut(cfg.orderedUpstreams(), "username=Notch&serverId=5c", cfg)
+                .get(5, TimeUnit.SECONDS);
+            assertEquals("minehut", assertInstanceOf(HasJoinedRelay.Result.Match.class, matchDuringCooldown).upstream());
+            assertEquals(List.of("minekeep", "minehut"), arrivalOrder);
+            assertTrue(trackedRelay.demotedUpstreams(cfg).isEmpty());
+            assertEquals(2, infoLogs.size());
+
+            // Re-demote minehut, then disable demotion via demote-after-failures = 0.
+            handlers.put("minehut", ex -> {
+                ex.sendResponseHeaders(500, -1);
+                ex.close();
+            });
+            trackedRelay.fanOut(cfg.orderedUpstreams(), "username=Notch&serverId=5", cfg).get(5, TimeUnit.SECONDS);
+            trackedRelay.fanOut(cfg.orderedUpstreams(), "username=Notch&serverId=6", cfg).get(5, TimeUnit.SECONDS);
+            assertEquals(1, trackedRelay.demotedUpstreams(cfg).size());
+
+            MineLinkConfig disabledCfg = new MineLinkConfig(
+                cfg.upstreams(),
+                cfg.order(),
+                Set.of(),
+                1000,
+                500,
+                3000,
+                0,
+                30_000,
+                DirectBridgeConfig.disabled()
+            );
+            assertTrue(trackedRelay.demotedUpstreams(disabledCfg).isEmpty());
+            handlers.put("minekeep", ex -> sendBytes(ex, 200, profileBytes));
+            arrivalOrder.clear();
+            trackedRelay.fanOut(disabledCfg.orderedUpstreams(), "username=Notch&serverId=7", disabledCfg)
+                .get(5, TimeUnit.SECONDS);
+            assertEquals(List.of("minehut", "minekeep"), arrivalOrder);
+            assertTrue(trackedRelay.demotedUpstreams(cfg).isEmpty(), "Prior demotion state should be cleared when disabled");
+        }
+    }
+
+    @Test
+    void softDemotionCountsDeadlineHitsOnlyForInFlightAndIgnoresCancelledLosers() throws Exception {
+        AtomicLong clockNanos = new AtomicLong(1_000_000_000L);
+        try (HasJoinedRelay trackedRelay = new HasJoinedRelay(capturingLogger(new CopyOnWriteArrayList<>(), new CopyOnWriteArrayList<>()), clockNanos::get)) {
+            MineLinkConfig cfg = new MineLinkConfig(
+                Map.of("minehut", upstream("minehut"), "minekeep", upstream("minekeep")),
+                List.of("minehut", "minekeep"),
+                Set.of(),
+                5000,
+                5000,
+                120,
+                1,
+                30_000,
+                DirectBridgeConfig.disabled()
+            );
+
+            handlers.put("minehut", ex -> {
+                sleepQuietly(1000);
+                ex.sendResponseHeaders(204, -1);
+                ex.close();
+            });
+
+            HasJoinedRelay.Result res = trackedRelay.fanOut(cfg.orderedUpstreams(), "username=Notch&serverId=dl", cfg)
+                .get(5, TimeUnit.SECONDS);
+            assertInstanceOf(HasJoinedRelay.Result.Error.class, res);
+
+            List<HasJoinedRelay.DemotedUpstream> demoted = trackedRelay.demotedUpstreams(cfg);
+            assertEquals(1, demoted.size());
+            assertEquals("minehut", demoted.get(0).id(), "Only in-flight minehut should be demoted, not unreached minekeep");
+        }
+    }
+
+    private static Logger capturingLogger(List<String> warnings, List<String> infos) {
+        return (Logger) Proxy.newProxyInstance(
+            Logger.class.getClassLoader(),
+            new Class<?>[] {Logger.class},
+            (proxy, method, args) -> {
+                if ("warn".equals(method.getName()) && args != null && args.length >= 1) {
+                    warnings.add(formatSlf4j(args));
+                    return null;
+                }
+                if ("info".equals(method.getName()) && args != null && args.length >= 1) {
+                    infos.add(formatSlf4j(args));
+                    return null;
+                }
+                Class<?> rt = method.getReturnType();
+                if (rt == boolean.class) {
+                    return true;
+                }
+                if (rt == String.class) {
+                    return "test";
+                }
+                return null;
+            }
+        );
+    }
+
+    private static String formatSlf4j(Object[] args) {
+        String template = String.valueOf(args[0]);
+        if (args.length == 1) {
+            return template;
+        }
+        Object[] params;
+        if (args.length == 2 && args[1] instanceof Object[] arr) {
+            params = arr;
+        } else {
+            params = Arrays.copyOfRange(args, 1, args.length);
+        }
+        StringBuilder sb = new StringBuilder(template);
+        for (Object p : params) {
+            int idx = sb.indexOf("{}");
+            if (idx < 0) {
+                break;
+            }
+            sb.replace(idx, idx + 2, String.valueOf(p));
+        }
+        return sb.toString();
     }
 }

@@ -5,11 +5,13 @@ import dev.minelink.velocity.config.MineLinkConfig;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.net.URI;
+import java.net.URLDecoder;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.net.http.HttpTimeoutException;
 import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
@@ -29,6 +31,9 @@ import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.LongSupplier;
+import org.slf4j.Logger;
+import org.slf4j.helpers.NOPLogger;
 
 public final class HasJoinedRelay implements AutoCloseable {
 
@@ -37,6 +42,8 @@ public final class HasJoinedRelay implements AutoCloseable {
         "username=MineLinkProbe&serverId=0000000000000000000000000000000000000000";
     private static final String USER_AGENT = "minelink/" + BuildConstants.VERSION;
     private static final byte[] EMPTY_BYTES = new byte[0];
+
+    public record DemotedUpstream(String id, long remainingMs) {}
 
     public sealed interface Result permits Result.Match, Result.NoMatch, Result.Error {
         record Match(String upstream, UUID playerId, String username, byte[] body) implements Result {}
@@ -78,13 +85,31 @@ public final class HasJoinedRelay implements AutoCloseable {
     private final HttpClient httpClient;
     private final ScheduledThreadPoolExecutor scheduler;
     private final UpstreamMetrics metrics;
+    private final UpstreamHealthTracker healthTracker;
 
     public HasJoinedRelay() {
-        this(new UpstreamMetrics());
+        this(new UpstreamMetrics(), NOPLogger.NOP_LOGGER, System::nanoTime);
     }
 
     public HasJoinedRelay(UpstreamMetrics metrics) {
+        this(metrics, NOPLogger.NOP_LOGGER, System::nanoTime);
+    }
+
+    public HasJoinedRelay(Logger logger) {
+        this(new UpstreamMetrics(), logger, System::nanoTime);
+    }
+
+    public HasJoinedRelay(UpstreamMetrics metrics, Logger logger) {
+        this(metrics, logger, System::nanoTime);
+    }
+
+    HasJoinedRelay(Logger logger, LongSupplier nanoClock) {
+        this(new UpstreamMetrics(), logger, nanoClock);
+    }
+
+    HasJoinedRelay(UpstreamMetrics metrics, Logger logger, LongSupplier nanoClock) {
         this.metrics = Objects.requireNonNull(metrics, "metrics");
+        this.healthTracker = new UpstreamHealthTracker(logger, nanoClock);
         AtomicInteger httpIdx = new AtomicInteger(1);
         this.httpExecutor = Executors.newCachedThreadPool(r -> {
             Thread t = new Thread(r, "minelink-upstream-" + httpIdx.getAndIncrement());
@@ -113,14 +138,15 @@ public final class HasJoinedRelay implements AutoCloseable {
         if (upstreams.isEmpty()) {
             return CompletableFuture.completedFuture(new Result.Error("no upstreams configured"));
         }
-        FanOut fanOut = new FanOut(upstreams, rawQuery, config);
+        List<Upstream> effectiveOrder = healthTracker.orderUpstreams(upstreams, config.demoteAfterFailures());
+        FanOut fanOut = new FanOut(effectiveOrder, rawQuery, config);
         fanOut.start();
         return fanOut.future;
     }
 
     /**
      * Probes each upstream concurrently with a synthetic hasJoined request.
-     * Results are never recorded into live login {@link UpstreamMetrics}.
+     * Results are never recorded into live login {@link UpstreamMetrics} or demotion state.
      */
     public CompletableFuture<List<ProbeResult>> probeAll(List<Upstream> upstreams, int timeoutMs) {
         if (upstreams.isEmpty()) {
@@ -205,21 +231,91 @@ public final class HasJoinedRelay implements AutoCloseable {
         return mapped;
     }
 
+    public List<DemotedUpstream> demotedUpstreams(MineLinkConfig config) {
+        return healthTracker.demotedUpstreams(config.order(), config.demoteAfterFailures());
+    }
+
+    public void clearDemotions() {
+        healthTracker.clear();
+    }
+
+    static boolean hasIpParam(String rawQuery) {
+        if (rawQuery == null || rawQuery.isEmpty()) {
+            return false;
+        }
+        for (String part : rawQuery.split("&", -1)) {
+            if (isIpParam(part)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    static String stripIpParam(String rawQuery) {
+        if (rawQuery == null || rawQuery.isEmpty()) {
+            return rawQuery;
+        }
+        String[] parts = rawQuery.split("&", -1);
+        StringBuilder out = null;
+        for (int i = 0; i < parts.length; i++) {
+            String part = parts[i];
+            if (isIpParam(part)) {
+                if (out == null) {
+                    out = new StringBuilder(rawQuery.length());
+                    for (int j = 0; j < i; j++) {
+                        if (j > 0) {
+                            out.append('&');
+                        }
+                        out.append(parts[j]);
+                    }
+                }
+            } else if (out != null) {
+                if (out.length() > 0) {
+                    out.append('&');
+                }
+                out.append(part);
+            }
+        }
+        return out != null ? out.toString() : rawQuery;
+    }
+
+    private static boolean isIpParam(String part) {
+        int eq = part.indexOf('=');
+        String rawKey = eq >= 0 ? part.substring(0, eq) : part;
+        if ("ip".equals(rawKey)) {
+            return true;
+        }
+        if (rawKey.indexOf('%') >= 0) {
+            try {
+                return "ip".equals(URLDecoder.decode(rawKey, StandardCharsets.UTF_8));
+            } catch (IllegalArgumentException ignored) {
+                return false;
+            }
+        }
+        return false;
+    }
+
     @Override
     public void close() {
         scheduler.shutdownNow();
         httpExecutor.shutdownNow();
     }
 
-    private CompletableFuture<Outcome> query(Upstream upstream, String rawQuery, int timeoutMs) {
+    private CompletableFuture<Outcome> query(Upstream upstream, String rawQuery, MineLinkConfig config) {
+        String effectiveQuery = config.stripIpUpstreams().contains(upstream.id())
+            ? stripIpParam(rawQuery)
+            : rawQuery;
         URI uri;
         try {
-            uri = URI.create(upstream.hasJoinedUrl() + "?" + rawQuery);
+            String targetUrl = (effectiveQuery == null || effectiveQuery.isEmpty())
+                ? upstream.hasJoinedUrl()
+                : upstream.hasJoinedUrl() + "?" + effectiveQuery;
+            uri = URI.create(targetUrl);
         } catch (IllegalArgumentException e) {
             return CompletableFuture.completedFuture(new Outcome.Error("invalid URI"));
         }
 
-        int boundedTimeoutMs = Math.max(1, timeoutMs);
+        int boundedTimeoutMs = Math.max(1, config.upstreamTimeoutMs());
         HttpRequest request = HttpRequest.newBuilder(uri)
             .GET()
             .timeout(Duration.ofMillis(boundedTimeoutMs))
@@ -427,6 +523,7 @@ public final class HasJoinedRelay implements AutoCloseable {
 
         private void onDeadline() {
             Result result;
+            List<String> timedOutIds;
             List<CompletableFuture<Outcome>> toCancel;
             List<ScheduledFuture<?>> timersToCancel;
             Map<String, Long> timedOutLatencies = new LinkedHashMap<>();
@@ -435,7 +532,8 @@ public final class HasJoinedRelay implements AutoCloseable {
                 if (done) {
                     return;
                 }
-                for (String id : inFlight.keySet()) {
+                timedOutIds = new ArrayList<>(inFlight.keySet());
+                for (String id : timedOutIds) {
                     errors.add(id + ": deadline");
                     Long started = inFlightStartNanos.get(id);
                     long elapsedMs = started != null ? TimeUnit.NANOSECONDS.toMillis(nowNanos - started) : config.deadlineMs();
@@ -455,6 +553,9 @@ public final class HasJoinedRelay implements AutoCloseable {
             for (Map.Entry<String, Long> entry : timedOutLatencies.entrySet()) {
                 metrics.recordError(entry.getKey(), "deadline", entry.getValue());
             }
+            for (String id : timedOutIds) {
+                healthTracker.recordFailure(id, "deadline", config.demoteAfterFailures(), config.demoteCooldownMs());
+            }
             cancelAll(toCancel, timersToCancel);
             future.complete(result);
         }
@@ -465,7 +566,7 @@ public final class HasJoinedRelay implements AutoCloseable {
             }
             Upstream upstream = upstreams.get(launched++);
             long startNanos = System.nanoTime();
-            CompletableFuture<Outcome> call = query(upstream, rawQuery, config.upstreamTimeoutMs());
+            CompletableFuture<Outcome> call = query(upstream, rawQuery, config);
             inFlight.put(upstream.id(), call);
             inFlightStartNanos.put(upstream.id(), startNanos);
 
@@ -486,6 +587,8 @@ public final class HasJoinedRelay implements AutoCloseable {
                 boolean shouldAdvance = false;
                 boolean recordMetric = false;
                 String errorReason = null;
+                boolean recordSuccess = false;
+                String failureReason = null;
 
                 synchronized (this) {
                     inFlight.remove(upstream.id());
@@ -497,6 +600,7 @@ public final class HasJoinedRelay implements AutoCloseable {
                     completed++;
 
                     if (outcome instanceof Outcome.Match match) {
+                        recordSuccess = true;
                         toCancel = new ArrayList<>(inFlight.values());
                         inFlight.clear();
                         inFlightStartNanos.clear();
@@ -510,14 +614,22 @@ public final class HasJoinedRelay implements AutoCloseable {
                             match.body()
                         );
                     } else {
-                        if (outcome instanceof Outcome.Error err) {
+                        if (outcome instanceof Outcome.NoMatch) {
+                            recordSuccess = true;
+                        } else if (outcome instanceof Outcome.Error err) {
                             errorReason = err.reason();
                             errors.add(upstream.id() + ": " + errorReason);
+                            if (!"cancelled".equals(errorReason)) {
+                                failureReason = errorReason;
+                            }
                         } else if (ex != null) {
                             Throwable cause = unwrap(ex);
                             String msg = cause.getMessage();
                             errorReason = (msg == null || msg.isBlank()) ? cause.getClass().getSimpleName() : msg;
                             errors.add(upstream.id() + ": " + errorReason);
+                            if (!(cause instanceof CancellationException)) {
+                                failureReason = errorReason;
+                            }
                         }
                         shouldAdvance = true;
                         if (completed == upstreams.size()) {
@@ -539,6 +651,16 @@ public final class HasJoinedRelay implements AutoCloseable {
                     } else {
                         metrics.recordMiss(upstream.id(), elapsedMs);
                     }
+                }
+                if (recordSuccess) {
+                    healthTracker.recordSuccess(upstream.id(), config.demoteAfterFailures());
+                } else if (failureReason != null) {
+                    healthTracker.recordFailure(
+                        upstream.id(),
+                        failureReason,
+                        config.demoteAfterFailures(),
+                        config.demoteCooldownMs()
+                    );
                 }
 
                 if (finished != null) {

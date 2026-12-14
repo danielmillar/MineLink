@@ -16,9 +16,9 @@ MineLink is an independent project and isn't affiliated with Minehut, MineKeep, 
 
 When Velocity boots, it fires `ProxyInitializeEvent` before opening its listening socket or loading `InitialLoginSessionHandler`. MineLink catches that window and starts a lightweight HTTP server bound strictly to `127.0.0.1` on an OS-assigned port. It then points `mojang.sessionserver` at that local URL, behind a fresh 16-byte random hex token (`/session/minecraft/hasJoined` under a 32-character secret) generated on every boot—nothing off the machine can reach the socket, and other local processes can't guess the route.
 
-From there, Velocity verifies joins the same way it would against Mojang—just aimed at loopback instead. **Upstream order** decides which network gets asked first (`minehut`, then `minekeep` by default). If the first network answers `204` or fails, the next one fires right away. If it stalls past `stagger-ms` (`250 ms` by default), the next upstream starts in parallel while the first keeps running, so a slow response from one network doesn't stall joins from the other. Fast Minehut logins never touch MineKeep at all.
+From there, Velocity verifies joins the same way it would against Mojang—just aimed at loopback instead. **Upstream order** decides which network gets asked first (`minehut`, then `minekeep` by default). If the first network answers `204` or fails, the next one fires right away. If it stalls past `stagger-ms` (`250 ms` by default), the next upstream starts in parallel while the first keeps running, so a slow response from one network doesn't stall joins from the other. Fast Minehut logins never touch MineKeep at all. If an upstream fails `demote-after-failures` times in a row (timeouts, bad HTTP statuses, invalid `200` bodies, I/O errors, or deadline hits), MineLink temporarily demotes it to the back of the lookup order for `demote-cooldown-ms` so healthy upstreams answer immediately—while still checking the demoted upstream if every healthy upstream returns `204`, and restoring it immediately on any clean `200` or `204`.
 
-Before accepting any `200`, the plugin checks that the JSON body has an undashed 32-character hex `id`, a non-empty `name` up to 64 characters, and a `properties` array of objects with string `name` and `value` fields (plus an optional `signature` that's a string or `null`). HTML error or challenge pages fail that check and fall through instead of breaking Velocity's parser. Once an upstream matches, any remaining in-flight lookups are cancelled and the raw response bytes go straight back to Velocity untouched—Mojang skin signatures and any extra fields survive intact. The original query string goes out verbatim with `User-Agent: minelink/<version>`, and redirects are never followed.
+Before accepting any `200`, the plugin checks that the JSON body has an undashed 32-character hex `id`, a non-empty `name` up to 64 characters, and a `properties` array of objects with string `name` and `value` fields (plus an optional `signature` that's a string or `null`). HTML error or challenge pages fail that check and fall through instead of breaking Velocity's parser. Once an upstream matches, any remaining in-flight lookups are cancelled and the raw response bytes go straight back to Velocity untouched—Mojang skin signatures and any extra fields survive intact. The original query string goes out verbatim with `User-Agent: minelink/<version>` (except upstreams listed in `strip-ip-upstreams`, which have only the `ip` parameter removed), and redirects are never followed.
 
 Disconnect codes stay accurate too. Velocity receives `204` ("online mode only") only when every configured upstream returns `204` cleanly; any timeout, bad status, invalid `200`, or `deadline-ms` hit turns into `503` ("authentication servers are down") when nothing matched.
 
@@ -50,7 +50,10 @@ order = ["minehut", "minekeep"]
 upstream-timeout-ms = 3500
 stagger-ms = 250
 deadline-ms = 4500
+demote-after-failures = 3
+demote-cooldown-ms = 30000
 debug = false
+# strip-ip-upstreams = ["minehut", "minekeep"]
 
 [upstreams]
 minehut = "https://api.minehut.com/mitm/proxy/session/minecraft/hasJoined"
@@ -59,18 +62,25 @@ minekeep = "https://sessionserver.minekeep.net/session/minecraft/hasJoined"
 [direct-bridge]
 enabled = false
 bind = "0.0.0.0:25566"
+max-connections = 1024
+max-connections-per-ip = 16
 ```
 
 | Key | Default | Bounds | Role |
 |---|---|---|---|
 | `order` | `["minehut", "minekeep"]` | At least one known ID | Priority list for lookups; blank entries and duplicates are ignored, and omitted upstreams aren't queried. |
+| `strip-ip-upstreams` | `[]` | Known upstream IDs | Upstreams from which only the `ip` query parameter is stripped before forwarding (useful when `prevent-client-proxy-connections = true` in `velocity.toml`, while keeping `&ip=` intact for `mojang`). |
 | `upstream-timeout-ms` | `3500` | `100`–`20000` | Per-upstream HTTP timeout in milliseconds before that call fails. |
 | `stagger-ms` | `250` | `0`–`20000` | Wait before firing the next upstream while the current one is still in flight (`0` queries all upstreams at once). |
 | `deadline-ms` | `4500` | `100`–`20000` | Hard ceiling for the whole login check; keep it at or above `upstream-timeout-ms` so the deadline doesn't cut off a single request early. |
+| `demote-after-failures` | `3` | `0`–`100` | Consecutive upstream errors before temporarily moving that upstream to the back of the lookup order (`0` disables demotion). |
+| `demote-cooldown-ms` | `30000` | `1000`–`300000` | Duration in milliseconds a failing upstream stays demoted before returning to its configured priority (cleared early on a clean `200` or `204`). |
 | `debug` | `false` | Boolean | Logs each `hasJoined` lookup outcome and elapsed time at INFO (can also be toggled live with `/minelink debug`). |
 | `direct-bridge.enabled` | `false` | Boolean | Starts the direct PROXY v2 bridge (see below). |
 | `direct-bridge.bind` | `"0.0.0.0:25566"` | `host:port`, port `1`–`65535` | Address direct players connect to. |
 | `direct-bridge.target` | Velocity's bound port on loopback | `host:port` | Where the bridge forwards connections; set it if Velocity's bound address can't be detected. |
+| `direct-bridge.max-connections` | `1024` | `0`–`65535` | Maximum total concurrent tunnels accepted by the direct bridge (`0` disables the global cap). |
+| `direct-bridge.max-connections-per-ip` | `16` | `0`–`65535` | Maximum concurrent tunnels per client IP (IPv4-mapped IPv6 addresses share the same bucket as IPv4; `0` disables the per-IP cap). |
 
 ### Direct Mojang connections under `haproxy-protocol = true`
 
@@ -90,7 +100,8 @@ bind = "0.0.0.0:25566"
 - Keep Velocity's main port firewalled to Minehut, MineKeep, and `127.0.0.1` so nobody can spoof PROXY headers directly.
 - Expose only `direct-bridge.bind` to direct players—the bridge always generates a fresh PROXY v2 header from the actual TCP peer IP.
 - Add `mojang` to `order` when you enable the bridge. If it's missing, MineLink logs a warning, and direct players fail authentication unless another upstream verifies them.
-- Reloading with `/minelink reload` leaves the bridge running without disconnecting players if `[direct-bridge]` settings haven't changed. Changing `bind` or `target` restarts the bridge and drops connections already open through it; setting `enabled = false` stops it.
+- Reloading with `/minelink reload` leaves the bridge running without disconnecting players if `bind` and `target` haven't changed—changes to `max-connections` and `max-connections-per-ip` apply live. Changing `bind` or `target` restarts the bridge and drops connections already open through it; setting `enabled = false` stops it.
+- If you keep `prevent-client-proxy-connections = true` in `velocity.toml` for direct Mojang players, add `strip-ip-upstreams = ["minehut", "minekeep"]` in `config.toml` so Velocity's `&ip=` parameter is stripped only for MITM upstreams while `mojang` still receives it verbatim. MineLink logs a one-time warning if it sees `&ip=` headed to `minehut` or `minekeep` without stripping configured.
 
 ### Custom upstreams
 
@@ -111,7 +122,7 @@ Edit `config.toml` and run `/minelink reload` (or `/velocity reload`) to apply c
 
 All subcommands require `minelink.admin` (or the proxy console) and support tab completion:
 
-- `/minelink` or `/minelink status`: prints the version, hook status, loopback port, upstream order, live online player counts per upstream, current timeouts, debug state, direct bridge state (`bind → target` with its active connection count, `Disabled`, or the startup error), and per-upstream attempt metrics (matches, misses, errors, rolling avg/p95 latency, and last error). It also flags when `online-mode` is off or an external `-Dmojang.sessionserver` property blocked startup.
+- `/minelink` or `/minelink status`: prints the version, hook status, loopback port, upstream order (plus any `strip-ip-upstreams` entries and currently demoted upstreams with remaining cooldown), live online player counts per upstream, current timeouts, debug state, direct bridge state (`bind → target` with active/limit counts and rejected connections if any, `Disabled`, or the startup error), and per-upstream attempt metrics (matches, misses, errors, rolling avg/p95 latency, and last error). It also flags when `online-mode` is off or an external `-Dmojang.sessionserver` property blocked startup.
 - `/minelink who <player>`: shows which upstream authenticated an online player along with when they were verified (tab-completes online player names).
 - `/minelink test`: runs an asynchronous live diagnostic probe against every configured upstream in `order` (without polluting login metrics) alongside local health checks (hook status, `online-mode`, direct bridge).
 - `/minelink debug [on|off]`: toggles verbose per-login `hasJoined` logging at INFO without editing `config.toml` (reloading `config.toml` resets it to the configured `debug` value).

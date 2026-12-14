@@ -11,6 +11,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Set;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -23,9 +24,12 @@ class MineLinkConfigTest {
         assertTrue(Files.exists(tempDir.resolve("config.toml")));
         assertTrue(warnings.isEmpty());
         assertEquals(List.of("minehut", "minekeep"), cfg.order());
+        assertEquals(Set.of(), cfg.stripIpUpstreams());
         assertEquals(3500, cfg.upstreamTimeoutMs());
         assertEquals(250, cfg.staggerMs());
         assertEquals(4500, cfg.deadlineMs());
+        assertEquals(3, cfg.demoteAfterFailures());
+        assertEquals(30_000, cfg.demoteCooldownMs());
         assertEquals(
             "https://api.minehut.com/mitm/proxy/session/minecraft/hasJoined",
             cfg.upstreams().get("minehut").hasJoinedUrl()
@@ -43,6 +47,77 @@ class MineLinkConfigTest {
         assertEquals("0.0.0.0", cfg.directBridge().bindHost());
         assertEquals(25566, cfg.directBridge().bindPort());
         assertNull(cfg.directBridge().targetHost());
+        assertEquals(1024, cfg.directBridge().maxConnections());
+        assertEquals(16, cfg.directBridge().maxConnectionsPerIp());
+    }
+
+    @Test
+    void parsesStripIpDemotionAndBridgeConnectionLimitKeys() {
+        List<String> warnings = new ArrayList<>();
+        MineLinkConfig cfg = MineLinkConfig.parse("""
+            order = ["minehut", "minekeep", "custom", "mojang"]
+            strip-ip-upstreams = ["minehut", "  ", "custom", "minehut", "minekeep"]
+            demote-after-failures = 0
+            demote-cooldown-ms = 1000
+
+            [upstreams]
+            custom = "https://auth.example.com/hasJoined"
+
+            [direct-bridge]
+            enabled = true
+            bind = "127.0.0.1:25566"
+            max-connections = 0
+            max-connections-per-ip = 65535
+            """, warnings::add);
+
+        assertTrue(warnings.isEmpty(), "Unexpected warnings: " + warnings);
+        assertEquals(Set.of("minehut", "custom", "minekeep"), cfg.stripIpUpstreams());
+        assertEquals(List.of("minehut", "custom", "minekeep"), List.copyOf(cfg.stripIpUpstreams()));
+        assertEquals(0, cfg.demoteAfterFailures());
+        assertEquals(1000, cfg.demoteCooldownMs());
+        assertEquals(0, cfg.directBridge().maxConnections());
+        assertEquals(65535, cfg.directBridge().maxConnectionsPerIp());
+
+        MineLinkConfig maxBounds = MineLinkConfig.parse("""
+            strip-ip-upstreams = []
+            demote-after-failures = 100
+            demote-cooldown-ms = 300000
+
+            [direct-bridge]
+            max-connections = 65535
+            max-connections-per-ip = 0
+            """);
+        assertEquals(Set.of(), maxBounds.stripIpUpstreams());
+        assertEquals(100, maxBounds.demoteAfterFailures());
+        assertEquals(300_000, maxBounds.demoteCooldownMs());
+        assertEquals(65535, maxBounds.directBridge().maxConnections());
+        assertEquals(0, maxBounds.directBridge().maxConnectionsPerIp());
+    }
+
+    @Test
+    void validatesDirectBridgeConfigLimitsAndSameEndpoints() {
+        DirectBridgeConfig a = new DirectBridgeConfig(true, "0.0.0.0", 25566, "127.0.0.1", 25577, 1024, 16);
+        DirectBridgeConfig b = new DirectBridgeConfig(true, "0.0.0.0", 25566, "127.0.0.1", 25577, 512, 8);
+        DirectBridgeConfig c = new DirectBridgeConfig(true, "0.0.0.0", 25567, "127.0.0.1", 25577, 1024, 16);
+        assertTrue(a.sameEndpoints(b));
+        assertFalse(a.sameEndpoints(c));
+        assertFalse(a.sameEndpoints(null));
+        assertThrows(
+            IllegalArgumentException.class,
+            () -> new DirectBridgeConfig(true, "0.0.0.0", 25566, null, 0, -1, 16)
+        );
+        assertThrows(
+            IllegalArgumentException.class,
+            () -> new DirectBridgeConfig(true, "0.0.0.0", 25566, null, 0, 65536, 16)
+        );
+        assertThrows(
+            IllegalArgumentException.class,
+            () -> new DirectBridgeConfig(true, "0.0.0.0", 25566, null, 0, 1024, -1)
+        );
+        assertThrows(
+            IllegalArgumentException.class,
+            () -> new DirectBridgeConfig(true, "0.0.0.0", 25566, null, 0, 1024, 65536)
+        );
     }
 
     @Test
@@ -170,7 +245,27 @@ class MineLinkConfigTest {
             "[direct-bridge]\nbind = \"0.0.0.0:70000\"",
             "[direct-bridge]\nbind = \":::25566\"",
             "[direct-bridge]\nbind = \"[::]:abc\"",
-            "[direct-bridge]\ntarget = \"127.0.0.1\""
+            "[direct-bridge]\ntarget = \"127.0.0.1\"",
+            "strip-ip-upstreams = \"minehut\"",
+            "\"strip-ip-upstreams\" = [\"minehut\"]",
+            "strip-ip-upstreams = [1]",
+            "strip-ip-upstreams = [\"unknown\"]",
+            "demote-after-failures = -1",
+            "demote-after-failures = 101",
+            "demote-after-failures = \"three\"",
+            "\"demote-after-failures\" = 3",
+            "demote-cooldown-ms = 999",
+            "demote-cooldown-ms = 300001",
+            "demote-cooldown-ms = \"30s\"",
+            "\"demote-cooldown-ms\" = 30000",
+            "[direct-bridge]\nmax-connections = -1",
+            "[direct-bridge]\nmax-connections = 65536",
+            "[direct-bridge]\nmax-connections = \"many\"",
+            "[direct-bridge]\n\"max-connections\" = 100",
+            "[direct-bridge]\nmax-connections-per-ip = -1",
+            "[direct-bridge]\nmax-connections-per-ip = 65536",
+            "[direct-bridge]\nmax-connections-per-ip = \"few\"",
+            "[direct-bridge]\n\"max-connections-per-ip\" = 16"
         );
 
         for (String toml : invalid) {

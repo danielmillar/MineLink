@@ -1,8 +1,12 @@
 package dev.minelink.velocity.bridge;
 
+import dev.minelink.velocity.config.DirectBridgeConfig;
 import java.io.IOException;
+import java.net.Inet4Address;
+import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.StandardSocketOptions;
+import java.net.UnknownHostException;
 import java.nio.ByteBuffer;
 import java.nio.channels.CancelledKeyException;
 import java.nio.channels.SelectionKey;
@@ -15,6 +19,8 @@ import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.LongSupplier;
 import org.slf4j.Logger;
 
 public final class DirectProxyBridge implements AutoCloseable {
@@ -25,6 +31,7 @@ public final class DirectProxyBridge implements AutoCloseable {
     private static final long DEFAULT_DRAIN_TIMEOUT_MS = 5_000;
     private static final long DEFAULT_WRITE_STALL_TIMEOUT_MS = 30_000;
     private static final long MAX_TIMED_SELECT_MS = 250;
+    static final long REJECTION_LOG_INTERVAL_NANOS = TimeUnit.SECONDS.toNanos(10);
 
     private final InetSocketAddress boundAddress;
     private final InetSocketAddress targetAddress;
@@ -32,13 +39,24 @@ public final class DirectProxyBridge implements AutoCloseable {
     private final long drainTimeoutNanos;
     private final long writeStallTimeoutNanos;
     private final long timedSelectMs;
+    private final LongSupplier logClock;
     private final Logger logger;
     private final ServerSocketChannel serverChannel;
     private final Selector selector;
     private final ByteBuffer discardBuffer = ByteBuffer.allocate(DISCARD_BUFFER_SIZE);
     private final Set<Tunnel> tunnels = ConcurrentHashMap.newKeySet();
+    private final ConcurrentHashMap<InetAddress, Integer> connectionsPerIp = new ConcurrentHashMap<>();
+    private final AtomicLong rejectedConnections = new AtomicLong();
     private final AtomicBoolean closed = new AtomicBoolean(false);
     private final Thread worker;
+    private volatile int maxConnections;
+    private volatile int maxConnectionsPerIp;
+    private boolean loggedGlobalRejection;
+    private long lastGlobalRejectionLogNanos;
+    private long suppressedGlobalRejections;
+    private boolean loggedPerIpRejection;
+    private long lastPerIpRejectionLogNanos;
+    private long suppressedPerIpRejections;
 
     public DirectProxyBridge(
         InetSocketAddress bindAddress,
@@ -48,9 +66,28 @@ public final class DirectProxyBridge implements AutoCloseable {
         this(
             bindAddress,
             targetAddress,
+            DirectBridgeConfig.DEFAULT_MAX_CONNECTIONS,
+            DirectBridgeConfig.DEFAULT_MAX_CONNECTIONS_PER_IP,
+            logger
+        );
+    }
+
+    public DirectProxyBridge(
+        InetSocketAddress bindAddress,
+        InetSocketAddress targetAddress,
+        int maxConnections,
+        int maxConnectionsPerIp,
+        Logger logger
+    ) throws IOException {
+        this(
+            bindAddress,
+            targetAddress,
             DEFAULT_CONNECT_TIMEOUT_MS,
             DEFAULT_DRAIN_TIMEOUT_MS,
             DEFAULT_WRITE_STALL_TIMEOUT_MS,
+            maxConnections,
+            maxConnectionsPerIp,
+            System::nanoTime,
             logger
         );
     }
@@ -63,6 +100,30 @@ public final class DirectProxyBridge implements AutoCloseable {
         long writeStallTimeoutMs,
         Logger logger
     ) throws IOException {
+        this(
+            bindAddress,
+            targetAddress,
+            connectTimeoutMs,
+            drainTimeoutMs,
+            writeStallTimeoutMs,
+            DirectBridgeConfig.DEFAULT_MAX_CONNECTIONS,
+            DirectBridgeConfig.DEFAULT_MAX_CONNECTIONS_PER_IP,
+            System::nanoTime,
+            logger
+        );
+    }
+
+    DirectProxyBridge(
+        InetSocketAddress bindAddress,
+        InetSocketAddress targetAddress,
+        long connectTimeoutMs,
+        long drainTimeoutMs,
+        long writeStallTimeoutMs,
+        int maxConnections,
+        int maxConnectionsPerIp,
+        LongSupplier logClock,
+        Logger logger
+    ) throws IOException {
         Objects.requireNonNull(bindAddress, "bindAddress");
         this.targetAddress = Objects.requireNonNull(targetAddress, "targetAddress");
         if (bindAddress.isUnresolved()) {
@@ -71,6 +132,11 @@ public final class DirectProxyBridge implements AutoCloseable {
         if (targetAddress.isUnresolved()) {
             throw new IllegalArgumentException("Unresolved target address: " + targetAddress.getHostString());
         }
+        validateLimit("maxConnections", maxConnections);
+        validateLimit("maxConnectionsPerIp", maxConnectionsPerIp);
+        this.maxConnections = maxConnections;
+        this.maxConnectionsPerIp = maxConnectionsPerIp;
+        this.logClock = Objects.requireNonNull(logClock, "logClock");
         long clampedConnectMs = Math.max(100, connectTimeoutMs);
         long clampedDrainMs = Math.max(100, drainTimeoutMs);
         long clampedWriteStallMs = Math.max(100, writeStallTimeoutMs);
@@ -125,6 +191,57 @@ public final class DirectProxyBridge implements AutoCloseable {
 
     public int activeConnections() {
         return tunnels.size();
+    }
+
+    public long rejectedConnections() {
+        return rejectedConnections.get();
+    }
+
+    public int maxConnections() {
+        return maxConnections;
+    }
+
+    public int maxConnectionsPerIp() {
+        return maxConnectionsPerIp;
+    }
+
+    public void updateLimits(int maxConnections, int maxConnectionsPerIp) {
+        validateLimit("maxConnections", maxConnections);
+        validateLimit("maxConnectionsPerIp", maxConnectionsPerIp);
+        this.maxConnections = maxConnections;
+        this.maxConnectionsPerIp = maxConnectionsPerIp;
+    }
+
+    int activeConnectionsForIp(InetAddress address) {
+        return connectionsPerIp.getOrDefault(normalizeAddress(address), 0);
+    }
+
+    int trackedIpCount() {
+        return connectionsPerIp.size();
+    }
+
+    static InetAddress normalizeAddress(InetAddress address) {
+        Objects.requireNonNull(address, "address");
+        byte[] ipv4 = ProxyProtocolV2.toIpv4OrNull(address);
+        if (ipv4 != null) {
+            if (address instanceof Inet4Address) {
+                return address;
+            }
+            try {
+                return InetAddress.getByAddress(ipv4);
+            } catch (UnknownHostException e) {
+                throw new AssertionError(e);
+            }
+        }
+        return address;
+    }
+
+    private static void validateLimit(String name, int value) {
+        if (value < 0 || value > DirectBridgeConfig.MAX_CONNECTION_LIMIT) {
+            throw new IllegalArgumentException(
+                name + " must be between 0 and " + DirectBridgeConfig.MAX_CONNECTION_LIMIT + ", got " + value
+            );
+        }
     }
 
     @Override
@@ -217,12 +334,38 @@ public final class DirectProxyBridge implements AutoCloseable {
 
     private void openTunnel(SocketChannel client) {
         SocketChannel backend = null;
+        InetAddress remoteIp = null;
+        boolean counted = false;
+        Tunnel tunnel = null;
         try {
+            InetSocketAddress remote = (InetSocketAddress) client.getRemoteAddress();
+            InetSocketAddress local = (InetSocketAddress) client.getLocalAddress();
+            if (remote == null || remote.getAddress() == null || local == null || local.getAddress() == null) {
+                closeQuietly(client);
+                return;
+            }
+            remoteIp = normalizeAddress(remote.getAddress());
+
+            int globalLimit = maxConnections;
+            if (globalLimit > 0 && tunnels.size() >= globalLimit) {
+                rejectedConnections.incrementAndGet();
+                logRejection(true, remoteIp, globalLimit);
+                closeQuietly(client);
+                return;
+            }
+
+            int perIpLimit = maxConnectionsPerIp;
+            if (!tryAcquireIpSlot(remoteIp, perIpLimit)) {
+                rejectedConnections.incrementAndGet();
+                logRejection(false, remoteIp, perIpLimit);
+                closeQuietly(client);
+                return;
+            }
+            counted = true;
+
             client.configureBlocking(false);
             client.setOption(StandardSocketOptions.TCP_NODELAY, true);
 
-            InetSocketAddress remote = (InetSocketAddress) client.getRemoteAddress();
-            InetSocketAddress local = (InetSocketAddress) client.getLocalAddress();
             byte[] proxyHeader = ProxyProtocolV2.encode(remote, local);
 
             backend = SocketChannel.open();
@@ -230,13 +373,95 @@ public final class DirectProxyBridge implements AutoCloseable {
             backend.setOption(StandardSocketOptions.TCP_NODELAY, true);
 
             boolean connected = backend.connect(targetAddress);
-            Tunnel tunnel = new Tunnel(client, backend, proxyHeader, !connected, System.nanoTime() + connectTimeoutNanos);
+            tunnel = new Tunnel(
+                client,
+                backend,
+                remoteIp,
+                proxyHeader,
+                !connected,
+                System.nanoTime() + connectTimeoutNanos
+            );
             tunnels.add(tunnel);
             tunnel.register();
         } catch (IOException | RuntimeException e) {
             logger.debug("Direct bridge failed to open tunnel to {}: {}", targetAddress, e.getMessage());
-            closeQuietly(client);
-            closeQuietly(backend);
+            if (tunnel != null) {
+                tunnel.close();
+            } else {
+                if (counted) {
+                    releaseIpSlot(remoteIp);
+                }
+                closeQuietly(client);
+                closeQuietly(backend);
+            }
+        }
+    }
+
+    private boolean tryAcquireIpSlot(InetAddress ip, int limit) {
+        boolean[] acquired = {false};
+        connectionsPerIp.compute(ip, (k, current) -> {
+            int count = current == null ? 0 : current;
+            if (limit > 0 && count >= limit) {
+                return current;
+            }
+            acquired[0] = true;
+            return count + 1;
+        });
+        return acquired[0];
+    }
+
+    private void releaseIpSlot(InetAddress ip) {
+        connectionsPerIp.computeIfPresent(ip, (k, current) -> current <= 1 ? null : current - 1);
+    }
+
+    private void logRejection(boolean global, InetAddress remoteIp, int limit) {
+        long now = logClock.getAsLong();
+        if (global) {
+            if (loggedGlobalRejection && now - lastGlobalRejectionLogNanos < REJECTION_LOG_INTERVAL_NANOS) {
+                suppressedGlobalRejections++;
+                return;
+            }
+            long suppressed = suppressedGlobalRejections;
+            suppressedGlobalRejections = 0;
+            loggedGlobalRejection = true;
+            lastGlobalRejectionLogNanos = now;
+            if (suppressed > 0) {
+                logger.warn(
+                    "Direct bridge rejected connection from {} (global limit {} reached; {} additional rejected since last log).",
+                    remoteIp.getHostAddress(),
+                    limit,
+                    suppressed
+                );
+            } else {
+                logger.warn(
+                    "Direct bridge rejected connection from {} (global limit {} reached).",
+                    remoteIp.getHostAddress(),
+                    limit
+                );
+            }
+        } else {
+            if (loggedPerIpRejection && now - lastPerIpRejectionLogNanos < REJECTION_LOG_INTERVAL_NANOS) {
+                suppressedPerIpRejections++;
+                return;
+            }
+            long suppressed = suppressedPerIpRejections;
+            suppressedPerIpRejections = 0;
+            loggedPerIpRejection = true;
+            lastPerIpRejectionLogNanos = now;
+            if (suppressed > 0) {
+                logger.warn(
+                    "Direct bridge rejected connection from {} (per-IP limit {} reached; {} additional rejected since last log).",
+                    remoteIp.getHostAddress(),
+                    limit,
+                    suppressed
+                );
+            } else {
+                logger.warn(
+                    "Direct bridge rejected connection from {} (per-IP limit {} reached).",
+                    remoteIp.getHostAddress(),
+                    limit
+                );
+            }
         }
     }
 
@@ -282,9 +507,11 @@ public final class DirectProxyBridge implements AutoCloseable {
     private final class Tunnel {
         final SocketChannel client;
         final SocketChannel backend;
+        final InetAddress remoteIp;
         final ByteBuffer toBackend;
         final ByteBuffer toClient;
         final long connectDeadlineNanos;
+        final AtomicBoolean tunnelClosed = new AtomicBoolean(false);
         SelectionKey clientKey;
         SelectionKey backendKey;
         boolean connecting;
@@ -295,17 +522,18 @@ public final class DirectProxyBridge implements AutoCloseable {
         boolean clientWriteStalled;
         long drainDeadlineNanos;
         long clientWriteDeadlineNanos;
-        boolean closed;
 
         Tunnel(
             SocketChannel client,
             SocketChannel backend,
+            InetAddress remoteIp,
             byte[] proxyHeader,
             boolean connecting,
             long connectDeadlineNanos
         ) {
             this.client = client;
             this.backend = backend;
+            this.remoteIp = remoteIp;
             this.connecting = connecting;
             this.connectDeadlineNanos = connectDeadlineNanos;
 
@@ -328,7 +556,7 @@ public final class DirectProxyBridge implements AutoCloseable {
         }
 
         void handle(SelectionKey key) {
-            if (closed) {
+            if (tunnelClosed.get()) {
                 return;
             }
             try {
@@ -357,7 +585,7 @@ public final class DirectProxyBridge implements AutoCloseable {
                             }
                         }
                     }
-                    if (!closed && key.isValid() && key.isWritable()) {
+                    if (!tunnelClosed.get() && key.isValid() && key.isWritable()) {
                         flushToClient();
                     }
                 } else if (key == backendKey) {
@@ -367,12 +595,12 @@ public final class DirectProxyBridge implements AutoCloseable {
                         }
                         flushToClient();
                     }
-                    if (!closed && key.isValid() && key.isWritable() && !backendEof) {
+                    if (!tunnelClosed.get() && key.isValid() && key.isWritable() && !backendEof) {
                         flush(backend, toBackend);
                     }
                 }
 
-                if (!closed) {
+                if (!tunnelClosed.get()) {
                     updateInterests();
                 }
             } catch (IOException e) {
@@ -438,7 +666,7 @@ public final class DirectProxyBridge implements AutoCloseable {
         }
 
         private void updateInterests() throws IOException {
-            if (closed || connecting) {
+            if (tunnelClosed.get() || connecting) {
                 return;
             }
 
@@ -496,11 +724,11 @@ public final class DirectProxyBridge implements AutoCloseable {
         }
 
         void close() {
-            if (closed) {
+            if (!tunnelClosed.compareAndSet(false, true)) {
                 return;
             }
-            closed = true;
             tunnels.remove(this);
+            releaseIpSlot(remoteIp);
             if (clientKey != null) {
                 clientKey.cancel();
             }
